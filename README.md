@@ -1,5 +1,7 @@
 # WSL Desktop
 
+简体中文 · [English](README.en.md)
+
 WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和 Slint 构建。你可以从一个窗口管理 Linux 发行版、磁盘、备份和任务记录。
 
 ## 下载与首次运行
