@@ -1,0 +1,111 @@
+use std::{
+    io::{Read, Write},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Session {
+    child: wsl_core::ManagedChild,
+    port: u16,
+}
+
+pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
+    let mut slot = session.lock().map_err(|_| "无法访问配置面板会话。")?;
+    if let Some(active) = slot.as_mut() {
+        if active.child.try_wait().is_ok_and(|status| status.is_none()) && ready(active.port) {
+            return show(active.port);
+        }
+    }
+    slot.take();
+    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+    let port = reservation.local_addr().map_err(|error| error.to_string())?.port();
+    drop(reservation);
+    let mut active = Session { child: wsl_core::hermes::dashboard(port)?, port };
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = active.child.try_wait().map_err(|error| error.to_string())? {
+            return Err(format!("Hermes 配置面板提前退出（{status}）。可从专用终端查看 Hermes 的启动提示。"));
+        }
+        if ready(port) {
+            *slot = Some(active);
+            return show(port);
+        }
+        if Instant::now() >= until {
+            return Err("等待本机 Hermes 配置面板超时。请检查 WSL 本机端口转发和 Hermes 的安装状态。".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn ready(port: u16) -> bool {
+    // The panel is polled while it starts; a short timeout keeps the UI
+    // responsive. Tests inject a longer one because parallel test threads can
+    // delay the local server past the production budget.
+    ready_with_timeout(port, Duration::from_millis(350))
+}
+
+fn ready_with_timeout(port: u16, timeout: Duration) -> bool {
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&address.into(), timeout) else { return false };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+        || write!(stream, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").is_err()
+    {
+        return false;
+    }
+    let mut response = [0; 12];
+    stream.read_exact(&mut response).is_ok() && response.starts_with(b"HTTP/1.") && matches!(response[9], b'2' | b'3')
+}
+
+fn show(port: u16) -> Result<String, String> {
+    let url = format!("http://127.0.0.1:{port}/");
+    open_browser(&url)?;
+    Ok(format!("已打开 Hermes 配置面板 · {url}"))
+}
+
+#[cfg(windows)]
+fn open_browser(url: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    let result = unsafe { ShellExecuteW(null_mut(), null(), url.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+    if result as isize <= 32 { return Err("配置面板已启动，但 Windows 无法打开默认浏览器。".into()); }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_browser(_: &str) -> Result<(), String> { Err("需要在 Windows 上打开配置面板。".into()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_successful_http_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for status in ["503 Busy", "200 OK"] {
+                let (mut client, _) = listener.accept().unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = std::io::BufReader::new(&client);
+                loop {
+                    use std::io::BufRead;
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                }
+                write!(client, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+            }
+        });
+        // Use a generous timeout: this test runs alongside 26 others and the
+        // local server thread can be scheduled late under load.
+        let budget = Duration::from_secs(5);
+        assert!(!ready_with_timeout(port, budget), "503 must not count as ready");
+        assert!(ready_with_timeout(port, budget), "200 must count as ready");
+        server.join().unwrap();
+    }
+}

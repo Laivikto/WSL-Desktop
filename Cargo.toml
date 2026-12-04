@@ -1,0 +1,9 @@
+[workspace]
+members = ["crates/wsl-core", "crates/wsl-app"]
+resolver = "2"
+default-members = ["crates/wsl-app"]
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

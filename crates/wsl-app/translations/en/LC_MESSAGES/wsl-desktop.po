@@ -1,0 +1,613 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: en\n"
+
+msgid "加载在线目录以查看可安装的发行版。"
+msgstr "Load the online catalog to view available distributions."
+
+msgid "正在读取 WSL 发行版…"
+msgstr "Reading WSL distributions…"
+
+msgid "我的发行版"
+msgstr "My distributions"
+
+msgid "发行版目录"
+msgstr "Distribution catalog"
+
+msgid "设置"
+msgstr "Settings"
+
+msgid "资源与备份"
+msgstr "Resources and backups"
+
+msgid "任务中心"
+msgstr "Task center"
+
+msgid "网络与代理"
+msgstr "Network and proxy"
+
+msgid "从 Microsoft 官方源安装新发行版"
+msgstr "Install a distribution from Microsoft’s official catalog"
+
+msgid "调整主题和日志"
+msgstr "Change the theme and log settings"
+
+msgid "配置 WSL 2 资源，管理发行版磁盘、备份和连接"
+msgstr "Manage WSL 2 resources, disks, backups, and connections"
+
+msgid "查看操作进度、最近结果和退出后待核对的任务"
+msgstr "View progress, recent results, and interrupted tasks"
+
+msgid "测试 Windows 网络，管理 WSL 2 自动代理"
+msgstr "Test Windows networking and manage WSL 2 auto proxy"
+
+msgid "↻  更新目录"
+msgstr "↻ Update catalog"
+
+msgid "搜索发行版"
+msgstr "Search distributions"
+
+msgid "↻  刷新"
+msgstr "↻ Refresh"
+
+msgid "刷新记录"
+msgstr "Refresh history"
+
+msgid "重启"
+msgstr "Restart"
+
+msgid "停止"
+msgstr "Stop"
+
+msgid "」会结束其中运行的进程。"
+msgstr "” will end its running processes."
+
+msgid "取消"
+msgstr "Cancel"
+
+msgid "确认重启"
+msgstr "Confirm restart"
+
+msgid "确认停止"
+msgstr "Confirm stop"
+
+msgid "  ·  默认"
+msgstr "  ·  Default"
+
+msgid "启动"
+msgstr "Start"
+
+msgid "文件"
+msgstr "Files"
+
+msgid "终端"
+msgstr "Terminal"
+
+msgid "识别系统"
+msgstr "Detect OS"
+
+msgid "收起"
+msgstr "Collapse"
+
+msgid "管理"
+msgstr "Manage"
+
+msgid "文件查看 · "
+msgstr "Files · "
+
+msgid "关闭文件面板"
+msgstr "Close file panel"
+
+msgid "路径"
+msgstr "Path"
+
+msgid "/home/user 或 /etc/nginx"
+msgstr "/home/user or /etc/nginx"
+
+msgid "打开"
+msgstr "Open"
+
+msgid "快速跳转："
+msgstr "Quick links:"
+
+msgid "管理 · "
+msgstr "Manage · "
+
+msgid "已是默认发行版"
+msgstr "Already the default"
+
+msgid "设为默认"
+msgstr "Set as default"
+
+msgid "默认登录用户"
+msgstr "Default login user"
+
+msgid "例如 alice"
+msgstr "For example, alice"
+
+msgid "读取"
+msgstr "Read"
+
+msgid "保存"
+msgstr "Save"
+
+msgid "写入 /etc/wsl.conf，重启发行版后生效"
+msgstr "Writes to /etc/wsl.conf and applies after restarting the distribution"
+
+msgid "危险操作"
+msgstr "Danger zone"
+
+msgid "确认注销"
+msgstr "Confirm unregister"
+
+msgid "注销发行版"
+msgstr "Unregister distribution"
+
+msgid "确认名称与发行版名称不一致，已取消注销。"
+msgstr "The name did not match. Unregistering was canceled."
+
+msgid "注销会永久删除「"
+msgstr "Unregistering will permanently delete “"
+
+msgid "」及其全部 Linux 数据。请输入发行版名称确认："
+msgstr "” and all its Linux data. Enter the distribution name to confirm:"
+
+msgid "安装到"
+msgstr "Install to"
+
+msgid "留空则装到 WSL 默认位置，或填写尚不存在的新目录"
+msgstr "Leave empty for WSL’s default, or enter a new directory"
+
+msgid "选上级…"
+msgstr "Choose parent…"
+
+msgid "下载并安装「"
+msgstr "Download and install “"
+
+msgid "将使用 WSL 默认位置。"
+msgstr "WSL’s default location will be used."
+
+msgid "将安装到 "
+msgstr "It will be installed to "
+
+msgid "（须不存在）。"
+msgstr " (must not exist yet)."
+
+msgid "加入安装队列"
+msgstr "Queue installation"
+
+msgid "确认安装"
+msgstr "Confirm install"
+
+msgid "安装"
+msgstr "Install"
+
+msgid "取消任务"
+msgstr "Cancel task"
+
+msgid "全局资源 · 适用于所有 WSL 2 发行版"
+msgstr "Global resources · All WSL 2 distributions"
+
+msgid "处理器数量"
+msgstr "Processor count"
+
+msgid "内存 GiB"
+msgstr "Memory (GiB)"
+
+msgid "交换空间 GiB"
+msgstr "Swap (GiB)"
+
+msgid "查看当前设置"
+msgstr "View current settings"
+
+msgid "保存资源设置"
+msgstr "Save resources"
+
+msgid "发行版磁盘 · 移动和扩容前请先备份"
+msgstr "Distribution disk · Back up before moving or expanding"
+
+msgid "已安装的发行版名称"
+msgstr "Installed distribution name"
+
+msgid "查看磁盘"
+msgstr "View disk"
+
+msgid "用 VS Code 打开"
+msgstr "Open in VS Code"
+
+msgid "新的磁盘目录，例如 D:\\WSL\\Ubuntu"
+msgstr "New disk directory, e.g. D:\\WSL\\Ubuntu"
+
+msgid "选上级"
+msgstr "Choose parent"
+
+msgid "排队移动"
+msgstr "Queue move"
+
+msgid "移动已停止的实例"
+msgstr "Move stopped instance"
+
+msgid "新容量 GiB"
+msgstr "New capacity (GiB)"
+
+msgid "排队扩容"
+msgstr "Queue resize"
+
+msgid "扩容"
+msgstr "Expand"
+
+msgid "备份、还原与克隆"
+msgstr "Backup, restore, and clone"
+
+msgid "克隆保留源实例。支持时优先复制 WSL 2 虚拟磁盘，其余实例使用 TAR。"
+msgstr "Cloning keeps the source. It copies the WSL 2 virtual disk when supported and uses TAR otherwise."
+
+msgid "备份文件完整路径（.tar / .tar.gz）"
+msgstr "Full backup path (.tar / .tar.gz)"
+
+msgid "打开备份…"
+msgstr "Open backup…"
+
+msgid "选保存位置…"
+msgstr "Choose save location…"
+
+msgid "排队备份"
+msgstr "Queue backup"
+
+msgid "备份所选发行版"
+msgstr "Back up selected distribution"
+
+msgid "新发行版名称"
+msgstr "New distribution name"
+
+msgid "新实例的完整存储目录"
+msgstr "Full storage path for new instance"
+
+msgid "排队还原"
+msgstr "Queue restore"
+
+msgid "还原到新实例"
+msgstr "Restore to new instance"
+
+msgid "排队克隆"
+msgstr "Queue clone"
+
+msgid "克隆到新实例"
+msgstr "Clone to new instance"
+
+msgid "搬迁 WSL 1 使用上方的新实例名称和目录，保留原实例。"
+msgstr "WSL 1 migration uses the name and directory above and keeps the source."
+
+msgid "排队搬迁 WSL 1"
+msgstr "Queue WSL 1 migration"
+
+msgid "搬迁 WSL 1"
+msgstr "Migrate WSL 1"
+
+msgid "SSH · 所选发行版须已运行，并启用 systemd 和安装 OpenSSH Server"
+msgstr "SSH · Requires a running distribution with systemd and OpenSSH Server"
+
+msgid "查询 SSH"
+msgstr "Check SSH"
+
+msgid "开启 SSH"
+msgstr "Start SSH"
+
+msgid "关闭 SSH"
+msgstr "Stop SSH"
+
+msgid "使用上方的 Linux TAR 和新实例目录创建 Hermes-Agent。安装完成后可在配置面板选择模型和填写 API 密钥。"
+msgstr "Create Hermes-Agent using the Linux TAR and new directory above. Then open the dashboard to choose a model and enter API keys."
+
+msgid "创建专用实例"
+msgstr "Create dedicated instance"
+
+msgid "检测安装状态"
+msgstr "Check installation"
+
+msgid "安装 Hermes"
+msgstr "Install Hermes"
+
+msgid "将下载并运行 Nous Research 的官方安装程序，安装到 Hermes-Agent 中当前的 Linux 用户。"
+msgstr "This downloads the official Nous Research installer and installs Hermes for the current Linux user in Hermes-Agent."
+
+msgid "打开配置面板"
+msgstr "Open configuration dashboard"
+
+msgid "打开专用终端"
+msgstr "Open dedicated terminal"
+
+msgid "刷新发行版列表"
+msgstr "Refresh distribution list"
+
+msgid "队列已暂停。请核对下方等待项，再继续执行。"
+msgstr "The queue is paused. Review the waiting tasks before resuming."
+
+msgid "继续队列"
+msgstr "Resume queue"
+
+msgid "还没有任务记录。"
+msgstr "No task history yet."
+
+msgid "等待中 · "
+msgstr "Waiting · "
+
+msgid "移除"
+msgstr "Remove"
+
+msgid "已完成"
+msgstr "Completed"
+
+msgid "待核对"
+msgstr "Needs review"
+
+msgid "任务结果未确认。请核对发行版列表、目标目录或备份文件，再决定是否重试。"
+msgstr "The outcome is unconfirmed. Check the distribution list, target directory, or backup before retrying."
+
+msgid "核对当前结果"
+msgstr "Check current result"
+
+msgid "应用连接测试"
+msgstr "App connection test"
+
+msgid "这些设置用于连接测试。WSL 在线安装由 WSL 自身负责网络请求。"
+msgstr "These settings apply to connection tests. WSL handles its own network requests for online installations."
+
+msgid "代理模式"
+msgstr "Proxy mode"
+
+msgid "直连"
+msgstr "Direct"
+
+msgid "跟随 Windows"
+msgstr "Use Windows settings"
+
+msgid "自定义代理"
+msgstr "Custom proxy"
+
+msgid "代理地址"
+msgstr "Proxy address"
+
+msgid "例如 http://127.0.0.1:7890"
+msgstr "For example, http://127.0.0.1:7890"
+
+msgid "代理认证"
+msgstr "Proxy authentication"
+
+msgid "账号（可选）"
+msgstr "Username (optional)"
+
+msgid "代理账号"
+msgstr "Proxy username"
+
+msgid "密码（可选）"
+msgstr "Password (optional)"
+
+msgid "代理密码"
+msgstr "Proxy password"
+
+msgid "绕过名单"
+msgstr "Bypass list"
+
+msgid "例如 localhost, 127.0.0.1, example.com"
+msgstr "For example, localhost, 127.0.0.1, example.com"
+
+msgid "用逗号分隔。域名同时匹配其子域名，填 * 时所有地址均直连。"
+msgstr "Separate entries with commas. Domains include their subdomains. Enter * to bypass the proxy for all addresses."
+
+msgid "测试地址"
+msgstr "Test URL"
+
+msgid "测试连接"
+msgstr "Test connection"
+
+msgid "WSL 2 自动代理"
+msgstr "WSL 2 auto proxy"
+
+msgid "使用 Windows 的 HTTP 代理信息。修改会备份 .wslconfig，下次完全停止并重启 WSL 后生效。"
+msgstr "Uses Windows HTTP proxy settings. Changes back up .wslconfig and apply after WSL is fully stopped and restarted."
+
+msgid "查看当前配置"
+msgstr "View configuration"
+
+msgid "开启自动代理"
+msgstr "Enable auto proxy"
+
+msgid "关闭自动代理"
+msgstr "Disable auto proxy"
+
+msgid "界面外观"
+msgstr "Appearance"
+
+msgid "跟随 Windows：当前系统使用深色"
+msgstr "Windows is currently using dark mode"
+
+msgid "跟随 Windows：当前系统使用浅色"
+msgstr "Windows is currently using light mode"
+
+msgid "当前固定使用深色主题"
+msgstr "Dark theme is selected"
+
+msgid "当前固定使用浅色主题"
+msgstr "Light theme is selected"
+
+msgid "跟随系统"
+msgstr "System"
+
+msgid "浅色"
+msgstr "Light"
+
+msgid "深色"
+msgstr "Dark"
+
+msgid "跟随系统时，切换 Windows 主题后重新打开本程序即可同步"
+msgstr "When using the system theme, reopen the app after changing the Windows theme."
+
+msgid "MCP 客户端配置"
+msgstr "MCP client configuration"
+
+msgid "可选：限定发行版名称"
+msgstr "Optional: restrict to one distribution"
+
+msgid "复制配置"
+msgstr "Copy configuration"
+
+msgid "把下面的 JSON 粘到 MCP 客户端的设置里即可接入本程序。填写发行版名称后才会提供启停工具，且只对该实例生效。"
+msgstr "Paste this JSON into the MCP client settings. Enter a distribution name to enable start and stop for that instance only."
+
+msgid "运行日志"
+msgstr "Application logs"
+
+msgid "打开当前目录"
+msgstr "Open current directory"
+
+msgid "日志目录"
+msgstr "Log directory"
+
+msgid "选择目录…"
+msgstr "Choose directory…"
+
+msgid "保存设置"
+msgstr "Save settings"
+
+msgid "保留天数"
+msgstr "Retention (days)"
+
+msgid "清理周期（天）"
+msgstr "Cleanup interval (days)"
+
+msgid "单文件上限（MiB）"
+msgstr "Max file size (MiB)"
+
+msgid "日志级别"
+msgstr "Log level"
+
+msgid "仅错误"
+msgstr "Errors only"
+
+msgid "警告以上"
+msgstr "Warnings and errors"
+
+msgid "常规"
+msgstr "Normal"
+
+msgid "详细"
+msgstr "Verbose"
+
+msgid "确认清理旧日志"
+msgstr "Confirm old log cleanup"
+
+msgid "立即清理"
+msgstr "Clean up now"
+
+msgid "将按已保存的保留天数清理当前日志目录中的过期日志。"
+msgstr "Removes expired logs from the current directory using the saved retention period."
+
+msgid "关闭所有发行版"
+msgstr "Shut down all distributions"
+
+msgid "终止 WSL 虚拟机并结束所有正在运行的发行版（wsl --shutdown）"
+msgstr "Stops the WSL VM and every running distribution (wsl --shutdown)."
+
+msgid "确认全部关闭"
+msgstr "Confirm shutdown"
+
+msgid "全部关闭"
+msgstr "Shut down all"
+
+msgid "界面语言"
+msgstr "Display language"
+
+msgid "运行中"
+msgstr "Running"
+
+msgid "已停止"
+msgstr "Stopped"
+
+msgid "状态未知"
+msgstr "Unknown"
+
+msgid "系统未识别"
+msgstr "OS not detected"
+
+msgid "未完成"
+msgstr "Failed"
+
+msgid "已取消"
+msgstr "Canceled"
+
+msgid "进行中"
+msgstr "In progress"
+
+msgid "{} 个发行版  ·  {} 个运行中"
+msgstr "Distributions: {}  ·  Running: {}"
+
+msgid "{} 个发行版  ·  {} 个状态未知"
+msgstr "Distributions: {}  ·  Unknown: {}"
+
+msgid "没有符合搜索条件的发行版。"
+msgstr "No distributions match your search."
+
+msgid "未找到发行版。可从发行版目录安装。"
+msgstr "No distributions found. Install one from the catalog."
+
+msgid "是否下载并安装「{}」？"
+msgstr "Download and install “{}”?"
+
+msgid "{}「{}」会结束其中运行的进程。"
+msgstr "{} “{}” and end its running processes?"
+
+msgid "注销会永久删除「{}」及其全部 Linux 数据。请输入发行版名称确认："
+msgstr "Unregistering will permanently delete “{}” and all its Linux data. Enter the distribution name to confirm:"
+
+msgid "将安装到 {}（须不存在）。"
+msgstr "It will be installed to {} (must not exist yet)."
+
+msgid "仅影响 .tar.gz；等级越高越省空间但更慢"
+msgstr "Affects .tar.gz only; higher levels save space but take longer"
+
+msgid "压缩等级"
+msgstr "Compression level"
+
+msgid "可选：自定义 Code.exe 完整路径，留空则自动查找"
+msgstr "Optional: full path to Code.exe; leave blank to auto-detect"
+
+msgid "用自定义路径打开"
+msgstr "Open with custom path"
+
+msgid "等待中 · "
+msgstr "Waiting · "
+
+msgid "选 Code.exe…"
+msgstr "Choose Code.exe…"
+
+msgid "WSL 环境诊断"
+msgstr "WSL diagnostics"
+
+msgid "正在检查 WSL…"
+msgstr "Checking WSL…"
+
+msgid "检查版本和状态"
+msgstr "Check version and status"
+
+msgid "若 WSL 未安装，可在 Windows 终端运行 wsl --install。若版本命令不受支持，请先更新 WSL。"
+msgstr "If WSL is missing, run wsl --install in Windows Terminal. If the version command is unsupported, update WSL first."
+
+msgid "收起日志"
+msgstr "Hide logs"
+
+msgid "查看日志"
+msgstr "View logs"
+
+msgid "最新日志"
+msgstr "Latest"
+
+msgid "更早"
+msgstr "Older"
+
+msgid "程序目录不可写，设置和日志使用临时目录。"
+msgstr "The program folder is read-only. Settings and logs use a temporary folder."
+
+msgid "将旧日志复制到新目录（保留原件）"
+msgstr "Copy old logs to the new folder (keep originals)"

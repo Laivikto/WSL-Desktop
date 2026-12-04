@@ -1,0 +1,11 @@
+[package]
+name = "wsl-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+flate2 = "=1.1.11"
+tempfile = "=3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
