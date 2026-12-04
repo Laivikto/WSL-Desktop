@@ -2,6 +2,14 @@
 
 WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和 Slint 构建。你可以从一个窗口管理 Linux 发行版、磁盘、备份和任务记录。
 
+## 下载与首次运行
+
+1. 在 Windows 11 x64 上打开 [最新版本](https://github.com/Laivikto/WSL-Desktop/releases/latest)，展开 **Assets**，下载 `WSL-Desktop.exe`。
+2. 把 EXE 放进自己的可写文件夹，双击打开。程序优先将设置和日志保存在这个文件夹，目录不可写时会使用本机临时目录。实际路径可在「设置」中查看。
+3. 打开「我的发行版」，点击「刷新」。在 Windows 终端运行 `wsl -l -v`，可核对发行版名称、运行状态和 WSL 版本。
+
+如果终端能列出发行版，但应用提示 `Wsl/E_ACCESSDENIED`，请关闭应用，从同一个终端运行 EXE，然后再次刷新。
+
 ## 功能
 
 | 模块 | 可以做什么 |
@@ -19,10 +27,6 @@ WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和
 
 - Windows 11，已安装并启用 WSL。可在 Windows 终端运行 `wsl -l -v` 查看状态。
 - 移动、扩容和指定目录安装依赖本机 WSL 版本支持相应命令。
-- 从 [GitHub Releases](https://github.com/Laivikto/WSL-Desktop/releases/latest) 下载 Windows x64 版 WSL-Desktop.exe，放入可写目录后双击运行。
-- 程序优先把设置和日志写在 EXE 同级目录。目录不可写时改用本机临时目录，设置页会显示路径。发行版及其数据仍由 WSL 管理。
-
-若应用显示 `Wsl/E_ACCESSDENIED`，先在普通 Windows 终端运行 `wsl -l -v`。如果终端有结果，尝试从同一终端或资源管理器直接打开用户目录下的 EXE。
 
 ## 从源码构建
 
