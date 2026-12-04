@@ -169,6 +169,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let fallback = if result.as_ref().is_err_and(|e| e.contains("/E_ACCESSDENIED")) {
                 wsl_core::registered_only().ok().filter(|rows| !rows.is_empty())
             } else { None };
+            if fallback.is_some() {
+                if let Err(error) = &result {
+                    let _ = logging::append_level(&log, logging::Level::Warn, error);
+                }
+            }
             let _ = send.send((result, action_error, fallback));
         });
     });
@@ -183,6 +188,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut issue = action_error;
         match result {
             Ok(list) => { *rows.lock().unwrap() = list; }
+            Err(_) if fallback.is_some() && issue.is_none() => {
+                // The list header and each row already indicate unknown live status.
+                *rows.lock().unwrap() = fallback.unwrap();
+            }
             Err(error) => {
                 let mut current = rows.lock().unwrap();
                 let error = if let Some(list) = fallback {
