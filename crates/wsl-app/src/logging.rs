@@ -5,10 +5,16 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 const PREFIX: &str = "wsl-desktop-";
 const DAY: i64 = 86_400;
+
+/// Serialises every write inside this process. `append_level` used to race with
+/// itself when the streaming and UI threads logged at the same moment, which
+/// could split a rolled part or interleave a half line.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// Default cap for a single daily log file. When a file would exceed this,
 /// the next day's file is used instead so no single file grows unbounded.
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -190,6 +196,7 @@ pub fn append(data: &Path, message: &str) -> Result<(), String> {
 
 /// Write a message at `level`, unless the configured minimum filters it out.
 pub fn append_level(data: &Path, level: Level, message: &str) -> Result<(), String> {
+    let _guard = WRITE_LOCK.lock().map_err(|_| "日志写入锁已损坏。".to_owned())?;
     let settings = Settings::load(data)?;
     if level > settings.level { return Ok(()); }
     write_daily(&settings.folder, Utc::now(), settings.max_bytes, level, message)
@@ -218,6 +225,9 @@ pub fn cleanup(data: &Path, force: bool) -> Result<(Settings, Option<(u64, u64)>
 /// retention sweep still recognises them.
 fn write_daily(folder: &Path, timestamp: DateTime<Utc>, max_bytes: u64, level: Level, message: &str) -> Result<(), String> {
     fs::create_dir_all(folder).map_err(error_text)?;
+    // Multi-line errors used to break the one-record-per-line format, which
+    // made the reader and the size accounting see phantom entries.
+    let message = message.replace('\r', "").replace('\n', "\\n");
     let line = format!("{} [{}] {message}\n", timestamp.format("%Y-%m-%d %H:%M:%S UTC"), level.as_str());
     let base = folder.join(format!("{PREFIX}{}.log", timestamp.format("%Y-%m-%d")));
     let path = if fits(&base, line.len() as u64, max_bytes)? {
@@ -252,7 +262,10 @@ fn remove_expired(folder: &Path, today: NaiveDate, retention: u32) -> Result<(u6
     for entry in fs::read_dir(folder).map_err(error_text)? {
         let entry = entry.map_err(error_text)?;
         let filename = entry.file_name();
-        let Some(date) = filename.to_str().and_then(log_date) else { continue; };
+        let Some(name) = filename.to_str() else { continue };
+        // Daily logs and the MCP audit trail both roll by date; without this the
+        // audit files grew forever because only `wsl-desktop-*` was swept.
+        let Some(date) = log_date(name).or_else(|| audit_date(name)) else { continue; };
         if (today - date).num_days() < i64::from(retention) { continue; }
         let metadata = fs::symlink_metadata(entry.path()).map_err(error_text)?;
         if !metadata.file_type().is_file() { continue; }
@@ -261,6 +274,13 @@ fn remove_expired(folder: &Path, today: NaiveDate, retention: u32) -> Result<(u6
         bytes = bytes.saturating_add(metadata.len());
     }
     Ok((count, bytes))
+}
+
+/// `mcp-audit-YYYY-MM-DD.jsonl`
+fn audit_date(filename: &str) -> Option<NaiveDate> {
+    let stem = filename.strip_prefix("mcp-audit-")?.strip_suffix(".jsonl")?;
+    let value = NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()?;
+    (value.format("%Y-%m-%d").to_string() == stem).then_some(value)
 }
 
 fn log_date(filename: &str) -> Option<NaiveDate> {
@@ -420,8 +440,34 @@ mod tests {
     }
 
     #[test]
-    fn only_removes_expired_daily_logs_in_the_selected_directory() {
+    fn sweeps_expired_mcp_audit_files_and_escapes_multiline_messages() {
         let dir = tempfile::tempdir().unwrap();
+        let old = "mcp-audit-2026-11-01.jsonl";
+        let fresh = "mcp-audit-2026-12-03.jsonl";
+        for name in [old, fresh, "mcp-audit-not-a-date.jsonl"] {
+            fs::write(dir.path().join(name), b"{}\n").unwrap();
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        // 3-day retention: 2026-11-01 expires, 2026-12-03 stays.
+        assert_eq!(remove_expired(dir.path(), today, 3).unwrap().0, 1);
+        assert!(!dir.path().join(old).exists());
+        assert!(dir.path().join(fresh).exists());
+        assert!(dir.path().join("mcp-audit-not-a-date.jsonl").exists());
+
+        // A multi-line error must stay on one physical line.
+        let now = DateTime::<Utc>::from_timestamp(1_790_000_000, 0).unwrap();
+        write_daily(dir.path(), now, DEFAULT_MAX_BYTES, Level::Error, "line one\nline two").unwrap();
+        let written = fs::read_dir(dir.path()).unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(PREFIX))
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+            .next().unwrap();
+        assert_eq!(written.lines().count(), 1, "{written:?}");
+        assert!(written.contains("line one\\nline two"), "{written:?}");
+    }
+
+    #[test]
+    fn only_removes_expired_daily_logs_in_the_selected_directory() {        let dir = tempfile::tempdir().unwrap();
         let old = "wsl-desktop-2026-11-29.log";
         for filename in [old, "wsl-desktop-2026-12-01.log", "wsl-desktop-2026-12-03.log",
             "wsl-desktop-2026-01-02.log.bak", "wsl-desktop.log", "unrelated.log"] {

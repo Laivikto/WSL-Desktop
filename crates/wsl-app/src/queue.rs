@@ -73,9 +73,14 @@ impl Queue {
 
 impl Entry {
     pub fn new(request: ManagementRequest) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
+        // A wall clock alone can repeat: the same 100 ns tick, or a clock that
+        // steps backwards. A process-wide counter makes the id unique anyway.
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        Self { id: format!("{}-{nanos}", std::process::id()), request }
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        Self { id: format!("{}-{nanos}-{sequence}", std::process::id()), request }
     }
 
     fn value(&self) -> Value {

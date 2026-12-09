@@ -97,21 +97,69 @@ fn system_program(name: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        return PathBuf::from(root).join("System32").join(name);
+        // `explorer.exe` lives in the Windows root, not in System32; every
+        // other helper this crate starts is a System32 tool.
+        if name.eq_ignore_ascii_case("explorer.exe") {
+            PathBuf::from(root).join(name)
+        } else {
+            PathBuf::from(root).join("System32").join(name)
+        }
     }
     #[cfg(not(windows))]
     PathBuf::from(name)
 }
 
 fn decode(bytes: &[u8]) -> String {
-    let utf16 = bytes.starts_with(&[255, 254])
-        || bytes.chunks_exact(2).take(64).filter(|pair| pair[1] == 0).count() >= 2;
+    let utf16 = bytes.starts_with(&[255, 254]) || looks_utf16(bytes);
     if utf16 {
         let bytes = bytes.strip_prefix(&[255, 254]).unwrap_or(bytes);
-        let units: Vec<_> = bytes.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-        return String::from_utf16_lossy(&units);
+        return String::from_utf16_lossy(&utf16_units(bytes));
     }
     String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(bytes)).into_owned()
+}
+
+/// Interpret `bytes` as little-endian UTF-16 code units, dropping a trailing
+/// odd byte rather than panicking on a truncated stream.
+fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect()
+}
+
+/// Does this buffer look like UTF-16LE? Two NUL high bytes early on are the
+/// signal; ASCII-only UTF-8 output never produces them.
+fn looks_utf16(bytes: &[u8]) -> bool {
+    bytes.as_chunks::<2>().0.iter().take(64).filter(|pair| pair[1] == 0).count() >= 2
+}
+
+fn stream_fragments(pending: &mut Vec<u8>, utf16: bool, final_chunk: bool) -> Vec<String> {
+    let mut result = Vec::new();
+    let step = if utf16 { 2 } else { 1 };
+    let mut start = 0;
+    let mut i = 0;
+    while i + step <= pending.len() {
+        let delimiter = if utf16 { pending[i + 1] == 0 && (pending[i] == b'\r' || pending[i] == b'\n') }
+            else { pending[i] == b'\r' || pending[i] == b'\n' };
+        if delimiter {
+            let part = &pending[start..i];
+            let text = if utf16 {
+                let units: Vec<_> = utf16_units(part).into_iter().filter(|&u| u != 0xfeff).collect();
+                String::from_utf16_lossy(&units)
+            } else { String::from_utf8_lossy(part).into_owned() };
+            if !text.trim().is_empty() { result.push(text.trim().to_owned()); }
+            start = i + step;
+        }
+        i += step;
+    }
+    if final_chunk && start < pending.len() {
+        let part = &pending[start..];
+        let text = if utf16 {
+            let units: Vec<_> = utf16_units(part).into_iter().filter(|&u| u != 0xfeff).collect();
+            String::from_utf16_lossy(&units)
+        } else { String::from_utf8_lossy(part).into_owned() };
+        if !text.trim().is_empty() { result.push(text.trim().to_owned()); }
+        start = pending.len();
+    }
+    pending.drain(..start);
+    result
 }
 
 /// Run a WSL command while streaming its output, reporting progress as it goes.
@@ -158,32 +206,22 @@ fn run_wsl_streaming_inner(
         let mut reader = std::io::BufReader::new(stdout_pipe);
         let mut all = Vec::new();
         let mut fragment = Vec::new();
+        let mut encoding = None;
         let mut buffer = [0; 4096];
-        loop {
-            let Ok(size) = std::io::Read::read(&mut reader, &mut buffer) else { break };
+        while let Ok(size) = std::io::Read::read(&mut reader, &mut buffer) {
             if size == 0 { break; }
-            for &byte in &buffer[..size] {
-                if byte == b'\r' || byte == b'\n' {
-                    if !fragment.is_empty() {
-                        let text = decode(&fragment);
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            // A closed receiver just means the caller stopped caring.
-                            let _ = line_sender.send(trimmed.to_owned());
-                        }
-                        fragment.clear();
-                    }
-                } else {
-                    fragment.push(byte);
-                }
+            fragment.extend_from_slice(&buffer[..size]);
+            if encoding.is_none() && fragment.len() >= 4 {
+                encoding = Some(fragment.starts_with(&[255, 254]) || looks_utf16(&fragment));
+            }
+            if let Some(utf16) = encoding {
+                for line in stream_fragments(&mut fragment, utf16, false) { let _ = line_sender.send(line); }
+                if fragment.len() > 131_072 { let remove = (fragment.len() - 131_072) & !1; fragment.drain(..remove); }
             }
             all.extend_from_slice(&buffer[..size]);
+            if all.len() > 131_072 { let remove = (all.len() - 131_072) & !1; all.drain(..remove); }
         }
-        if !fragment.is_empty() {
-            let text = decode(&fragment);
-            let trimmed = text.trim();
-            if !trimmed.is_empty() { let _ = line_sender.send(trimmed.to_owned()); }
-        }
+        for line in stream_fragments(&mut fragment, encoding.unwrap_or(false), true) { let _ = line_sender.send(line); }
         all
     });
     let stderr = thread::spawn(move || {
@@ -193,6 +231,7 @@ fn run_wsl_streaming_inner(
         while let Ok(size) = std::io::Read::read(&mut pipe, &mut buffer) {
             if size == 0 { break; }
             data.extend_from_slice(&buffer[..size]);
+            if data.len() > 131_072 { let remove = (data.len() - 131_072) & !1; data.drain(..remove); }
         }
         data
     });
@@ -205,11 +244,11 @@ fn run_wsl_streaming_inner(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Drain anything still queued before reporting the result.
+                let out = decode(&stdout.join().unwrap_or_default());
+                // Joining the reader first ensures its final fragments are queued.
                 while let Ok(line) = line_receiver.try_recv() {
                     on_line(&line);
                 }
-                let out = decode(&stdout.join().unwrap_or_default());
                 let err = decode(&stderr.join().unwrap_or_default());
                 if status.success() { return Ok(out); }
                 let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
@@ -229,11 +268,15 @@ fn run_wsl_streaming_inner(
             }
             Ok(None) if is_cancelled() => {
                 child.stop();
+                let _ = stdout.join();
+                let _ = stderr.join();
                 return Err("已请求停止安装，暂时无法确认 WSL 是否已完成注册。请在任务中心核对。".into());
             }
             Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(40)),
             result => {
                 child.stop();
+                let _ = stdout.join();
+                let _ = stderr.join();
                 return Err(match result {
                     Err(e) => format!("无法读取 WSL 命令状态：{e}"),
                     _ => "等待 WSL 响应超时。".into(),
@@ -299,8 +342,9 @@ fn find_percent(line: &str) -> Option<u8> {
 /// Parse a size such as `120.5 MB` or `1.2GB` into bytes.
 fn find_transfer_bytes(line: &str) -> Option<u64> {
     let lower = line.to_ascii_lowercase();
-    for unit in ["gb", "mb", "kb"] {
-        if let Some(position) = lower.find(unit) {
+    for (position, _) in lower.char_indices() {
+        for unit in ["gb", "mb", "kb"] {
+        if lower[position..].starts_with(unit) && lower[position + 2..].chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
             // Take the number immediately before the unit, allowing the spaces
             // that `wsl --install` puts between the number and the unit.
             let prefix = lower[..position].trim_end();
@@ -313,13 +357,14 @@ fn find_transfer_bytes(line: &str) -> Option<u64> {
                 .rev()
                 .collect();
             if number.is_empty() { continue; }
-            let value: f64 = number.parse().ok()?;
+            let Ok(value) = number.parse::<f64>() else { continue };
             let multiplier = match unit {
                 "gb" => 1024.0 * 1024.0 * 1024.0,
                 "mb" => 1024.0 * 1024.0,
                 _ => 1024.0,
             };
             return Some((value * multiplier) as u64);
+        }
         }
     }
     None
@@ -408,7 +453,7 @@ fn listed(name: &str, verbose: &str) -> (Option<u8>, bool) {
         let is_default = line.starts_with('*');
         let row = line.trim_start_matches('*').trim_start();
         if let Some(tail) = row.strip_prefix(name) {
-            if tail.starts_with(char::is_whitespace) && tail.split_whitespace().count() >= 2 {
+            if tail.chars().take_while(|c| c.is_whitespace()).count() >= 2 && tail.split_whitespace().count() >= 2 {
                 let version = tail.split_whitespace().last().and_then(|v| v.parse::<u8>().ok()).filter(|v| matches!(v, 1 | 2));
                 return (version, is_default);
             }
@@ -419,48 +464,54 @@ fn listed(name: &str, verbose: &str) -> (Option<u8>, bool) {
 
 #[cfg(windows)]
 fn registered_from_registry() -> Result<Vec<Distribution>, String> {
-    use std::os::windows::process::CommandExt;
-    let output = Command::new(system_program("reg.exe"))
-        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss", "/s"])
-        .creation_flags(0x0800_0000)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() { return Err("无法读取当前用户的发行版注册信息。".into()); }
-    let bytes = output.stdout;
-    // reg.exe emits the console code page when redirected. Reject lossy names
-    // rather than passing a substituted distribution name into an action.
-    let text = if bytes.starts_with(&[255, 254]) || bytes.get(1) == Some(&0) {
-        decode(&bytes)
-    } else {
-        String::from_utf8(bytes).map_err(|_| "无法无损解码发行版注册信息。".to_owned())?
-    };
-    Ok(parse_registered(&text))
-}
-
-fn parse_registered(text: &str) -> Vec<Distribution> {
-    let default = text.lines().find_map(|line| {
-        let field = line.trim().strip_prefix("DefaultDistribution")?;
-        Some(field.split_once("REG_SZ")?.1.trim())
-    });
-    text.split("\nHKEY_").filter_map(|key| {
-        let (_, path) = key.lines().next()?.rsplit_once('\\')?;
-        if !path.starts_with('{') || !path.ends_with('}') { return None; }
-        let name = key.lines().find_map(|line| {
-            let field = line.trim().strip_prefix("DistributionName")?;
-            Some(field.split_once("REG_SZ")?.1.trim())
-        })?;
-        let version = key.lines().find_map(|line| {
-            let field = line.trim().strip_prefix("Version")?;
-            let digits = field.split_once("REG_DWORD")?.1.trim().strip_prefix("0x")?;
-            u8::from_str_radix(digits, 16).ok().filter(|v| matches!(v, 1 | 2))
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Registry::*;
+    struct Key(HKEY);
+    impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+    fn open(parent: HKEY, name: &str) -> Result<Key, String> {
+        let mut key = null_mut();
+        let code = unsafe { RegOpenKeyExW(parent, wide(name).as_ptr(), 0, KEY_READ, &mut key) };
+        if code != 0 { return Err(format!("读取 WSL 注册表失败（{code}）。")); }
+        Ok(Key(key))
+    }
+    fn value(key: &Key, name: &str) -> Option<(u32, Vec<u8>)> {
+        let name = wide(name);
+        let mut kind = 0;
+        let mut size = 0;
+        if unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut kind, null_mut(), &mut size) } != 0 || size > 1_048_576 { return None; }
+        let mut bytes = vec![0; size as usize];
+        if unsafe { RegQueryValueExW(key.0, name.as_ptr(), null(), &mut kind, bytes.as_mut_ptr(), &mut size) } != 0 { return None; }
+        bytes.truncate(size as usize);
+        Some((kind, bytes))
+    }
+    fn string(key: &Key, name: &str) -> Option<String> {
+        let (kind, bytes) = value(key, name)?;
+        if kind != REG_SZ || bytes.len() % 2 != 0 { return None; }
+        let units: Vec<u16> = utf16_units(&bytes).into_iter().take_while(|&c| c != 0).collect();
+        String::from_utf16(&units).ok()
+    }
+    let root = open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss")?;
+    let default = string(&root, "DefaultDistribution");
+    let mut rows = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let code = unsafe { RegEnumKeyExW(root.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+        if code == 259 { break; }
+        if code != 0 { return Err(format!("枚举 WSL 注册表失败（{code}）。")); }
+        let id = String::from_utf16(&name[..len as usize]).map_err(|_| "注册表键名编码无效。")?;
+        let key = open(root.0, &id)?;
+        let Some(name) = string(&key, "DistributionName") else { continue };
+        let version = value(&key, "Version").and_then(|(kind, bytes)| {
+            if kind != REG_DWORD || bytes.len() != 4 { return None; }
+            let n = u32::from_le_bytes(bytes.try_into().ok()?);
+            u8::try_from(n).ok().filter(|v| matches!(v, 1 | 2))
         });
-        let base_path = key.lines().find_map(|line| {
-            let field = line.trim().strip_prefix("BasePath")?;
-            Some(field.split_once("REG_SZ")?.1.trim().to_owned())
-        });
-        Some(Distribution { name: name.into(), version, running: None, base_path, vhdx_bytes: None,
-            default: default.is_some_and(|id| id.eq_ignore_ascii_case(path.trim())) })
-    }).collect()
+        rows.push(Distribution { name, version, running: None, base_path: string(&key, "BasePath"), vhdx_bytes: None,
+            default: default.as_ref().is_some_and(|d| d.eq_ignore_ascii_case(&id)) });
+    }
+    Ok(rows)
 }
 
 #[cfg(windows)]
@@ -542,10 +593,6 @@ pub fn set_default(name: &str) -> Result<(), String> {
 /// WSL exposes no `--format` verb (checked against the `--manage` help text), so
 /// this is intentionally unsupported rather than guessing at an undocumented
 /// command that could destroy data without doing what the user expects.
-pub fn format_distro(_name: &str) -> Result<(), String> {
-    Err("当前 WSL 版本没有提供格式化命令。请安装系统盘镜像来获得全新的发行版，或手动处理 VHDX 文件。".into())
-}
-
 /// Unregister (delete) a distribution. The caller must pass the exact name
 /// back, mirroring the confirmation prompt shown in the UI.
 pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
@@ -571,6 +618,7 @@ pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
 ///
 /// Prefers `/etc/wsl.conf`, which is what WSL actually consults at launch.
 pub fn default_user(name: &str) -> Result<Option<String>, String> {
+    if !valid_instance_name(name) { return Err("发行版名称无效。".into()); }
     let raw = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
         "if [ -r /etc/wsl.conf ]; then cat /etc/wsl.conf; fi"])?;
     Ok(parse_wsl_conf_user(&raw))
@@ -578,22 +626,16 @@ pub fn default_user(name: &str) -> Result<Option<String>, String> {
 
 /// Write the default Linux user for a distribution.
 ///
-/// Uses `wsl --manage --set-default-user` when the installed WSL supports it,
-/// because WSL then keeps `/etc/wsl.conf` consistent itself. Falls back to
-/// editing `/etc/wsl.conf` in place for older builds.
+/// Writes `/etc/wsl.conf`, the same source used by `default_user`.
 pub fn set_default_user(name: &str, user: &str) -> Result<(), String> {
+    if !valid_instance_name(name) { return Err("发行版名称无效。".into()); }
     let user = user.trim();
-    if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+    if !user.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         return Err("用户名只能包含字母、数字、下划线、连字符和点。".into());
     }
     let verify = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
-        &format!("id -u {user}")])?;
+        "id -u -- \"$1\"", "sh", user])?;
     if verify.trim().is_empty() { return Err(format!("发行版中不存在用户「{user}」。")); }
-
-    if run_wsl(&["--help"]).is_ok_and(|help| help.contains("--set-default-user")) {
-        run_wsl(&["--manage", name, "--set-default-user", user])?;
-        return Ok(());
-    }
 
     let script = r#"conf=/etc/wsl.conf
 user=__USER__
@@ -604,8 +646,8 @@ fi
 cp "$conf" "$conf.wsl-desktop.bak"
 awk -v u="$user" '
 BEGIN { inuser = 0; done = 0 }
-/^\[user\]/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
-/^\[/ { inuser = 0 }
+tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
+/^[[:space:]]*\[/ { inuser = 0 }
 inuser && /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }
 { print }
 END { if (!done) { print ""; print "[user]"; print "default=" u } }
@@ -729,14 +771,14 @@ pub fn probe_system(name: &str) -> Result<DistroSystem, String> {
 
 /// Open an arbitrary path inside a distribution via Windows Explorer.
 pub fn open_files_at(name: &str, path: &str) -> Result<(), String> {
-    if name.is_empty() || name.contains(['\\', '\0', '\r', '\n']) {
+    if !valid_instance_name(name) {
         return Err("发行版名称无法用于该操作。".into());
     }
-    let clean = sanitize_linux_path(path);
+    let clean = sanitize_linux_path(path)?;
     let target = if clean.is_empty() {
         format!(r"\\wsl.localhost\{name}\")
     } else {
-        let trimmed = clean.trim_start_matches('/');
+        let trimmed = clean.trim_start_matches('/').replace('/', "\\");
         format!(r"\\wsl.localhost\{name}\{trimmed}")
     };
     Command::new(system_program("explorer.exe"))
@@ -746,15 +788,13 @@ pub fn open_files_at(name: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Keep only safe path characters and normalise separators.
-fn sanitize_linux_path(path: &str) -> String {
+/// Validate the path and normalise separators without losing Unicode characters.
+fn sanitize_linux_path(path: &str) -> Result<String, String> {
     let replaced = path.replace('\\', "/");
-    let mut cleaned: String = replaced
-        .chars()
-        .filter(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9') || "/._-~ @".contains(*c))
-        .collect();
-    while cleaned.contains("//") { cleaned = cleaned.replace("//", "/"); }
-    cleaned.trim().to_string()
+    if replaced.chars().any(|c| c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|')) || replaced.split('/').any(|part| part == "..") {
+        return Err("路径包含不支持的字符或上级目录。".into());
+    }
+    Ok(replaced.split('/').filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/"))
 }
 
 fn parse_os_release(text: &str) -> DistroSystem {
@@ -822,10 +862,20 @@ mod tests {
 
     #[test]
     fn sanitises_linux_paths() {
-        assert_eq!(sanitize_linux_path("/home/user/docs"), "/home/user/docs");
-        assert_eq!(sanitize_linux_path("\\home\\user"), "/home/user");
-        assert_eq!(sanitize_linux_path("/etc//passwd"), "/etc/passwd");
-        assert_eq!(sanitize_linux_path("/etc/passwd;rm -rf /"), "/etc/passwdrm -rf /");
+        assert_eq!(sanitize_linux_path("/home/用户/docs").unwrap(), "home/用户/docs");
+        assert_eq!(sanitize_linux_path("\\home\\user").unwrap(), "home/user");
+        assert_eq!(sanitize_linux_path("/etc//passwd").unwrap(), "etc/passwd");
+        assert!(sanitize_linux_path("/home/../etc").is_err());
+    }
+
+    #[test]
+    fn splits_utf16_stream_on_code_units_across_chunks() {
+        let bytes: Vec<u8> = "上 42%\r\n完成".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut pending = bytes[..5].to_vec();
+        assert!(stream_fragments(&mut pending, true, false).is_empty());
+        pending.extend_from_slice(&bytes[5..]);
+        assert_eq!(stream_fragments(&mut pending, true, false), vec!["上 42%"]);
+        assert_eq!(stream_fragments(&mut pending, true, true), vec!["完成"]);
     }
 
     #[test]

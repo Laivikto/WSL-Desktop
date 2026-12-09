@@ -46,13 +46,20 @@ pub fn recover(record: &Value) -> Result<bool, String> {
 fn paths(path: &Path) -> Result<(&Path, &str), String> {
     let parent = path.parent().ok_or("找不到临时目录。")?;
     let leaf = path.file_name().and_then(|value| value.to_str()).unwrap_or_default();
-    let name = parent.file_name().and_then(|value| value.to_str()).unwrap_or_default();
-    if !path.is_absolute() || !name.starts_with("wsl-desktop-stage-")
-        || !matches!(leaf, "backup.tar" | "backup.tar.gz" | "clone.tar" | "migration.tar" | "restore.tar")
-    {
+    if !path.is_absolute() || !is_managed_leaf(leaf) {
         return Err("路径不符合应用临时归档的规则。".into());
     }
     Ok((parent, leaf))
+}
+
+/// Staged archives live in a `wsl-desktop-stage-*` directory; a fast-clone
+/// staging disk is created next to the clone target instead, so both shapes
+/// are accepted while anything else stays refused.
+fn is_managed_leaf(leaf: &str) -> bool {
+    if matches!(leaf, "backup.tar" | "backup.tar.gz" | "clone.tar" | "migration.tar" | "restore.tar") {
+        return true;
+    }
+    leaf.starts_with("wsl-clone-") && leaf.ends_with(".vhdx.part") && leaf.len() > "wsl-clone-.vhdx.part".len()
 }
 
 fn error_text(error: impl std::fmt::Display) -> String { format!("无法安全回收临时归档：{error}") }

@@ -1,4 +1,4 @@
-msgid ""
+﻿msgid ""
 msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Language: en\n"
@@ -575,9 +575,6 @@ msgstr "Optional: full path to Code.exe; leave blank to auto-detect"
 
 msgid "用自定义路径打开"
 msgstr "Open with custom path"
-
-msgid "等待中 · "
-msgstr "Waiting · "
 
 msgid "选 Code.exe…"
 msgstr "Choose Code.exe…"

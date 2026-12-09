@@ -8,13 +8,27 @@ pub fn serve() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(2).collect();
     let allowed = match args.as_slice() {
         [] => None,
-        [flag, name] if flag == "--allow-lifecycle" && !name.trim().is_empty() => Some(name.as_str()),
+        [flag, name] if flag == "--allow-lifecycle" && !name.trim().is_empty() => {
+            let name = name.trim();
+            if !valid_lifecycle_name(name) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                    "--allow-lifecycle must name a distribution using letters, digits, dots, dashes or underscores"));
+            }
+            Some(name)
+        }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected --allow-lifecycle NAME")),
     };
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut initialized = false;
-    let audit_dir = super::data_dir().join("logs");
+    let data = super::data_dir();
+    // Follow the log folder the user configured, so the audit trail lands next
+    // to the other logs instead of an unrelated hard-coded `logs` directory.
+    let audit_dir = super::logging::Settings::load(&data)
+        .map_or_else(|_| data.join("logs"), |settings| settings.folder);
+    // The fallback data directory (a read-only install location) does not
+    // necessarily have the folder yet; create it before the first call.
+    std::fs::create_dir_all(&audit_dir)?;
     let windows_user = safe_label(&std::env::var("USERNAME").unwrap_or_default());
     let mut client = String::new();
     let mut sequence = 0_u64;
@@ -32,10 +46,9 @@ pub fn serve() -> io::Result<()> {
                 }
                 if request["method"] == "tools/call" && request.get("id").is_some() {
                     sequence += 1;
-                    let tool = match request["params"]["name"].as_str() {
-                        Some(name @ ("wsl_list" | "wsl_start" | "wsl_stop")) => name,
-                        _ => "unknown",
-                    };
+                    let tool = request["params"]["name"].as_str()
+                        .filter(|name| matches!(*name, "wsl_list" | "wsl_start" | "wsl_stop"))
+                        .unwrap_or("unknown");
                     let context = json!({"windows_user": windows_user, "client_declared": client,
                         "server_pid": std::process::id(), "sequence": sequence, "tool": tool, "scope": allowed,
                     });
@@ -71,7 +84,14 @@ fn safe_label(label: &str) -> String {
     label.chars().filter(|ch| !ch.is_control()).take(100).collect()
 }
 
+/// A distribution name that is safe to pass to `wsl.exe` as an argument.
+fn valid_lifecycle_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-')
+        && !name.contains(['\\', '/', '\0', '\r', '\n']) && !matches!(name, "." | "..")
+}
+
 fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
+    std::fs::create_dir_all(folder)?;
     let now = chrono::Utc::now();
     let mut record = context.clone();
     record["time_utc"] = json!(now.to_rfc3339());
@@ -136,7 +156,12 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
                         if row.running == Some(expected) { return Ok(format!("{} is already in the requested state.", row.name)); }
                         if row.running.is_none() { return Err("The distribution state is unavailable.".into()); }
                         act(&row.name, if expected { Action::Start } else { Action::Stop })?;
-                        let verified = distributions()?.iter().any(|d| d.name == row.name && d.running == Some(expected));
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        let verified = loop {
+                            if distributions()?.iter().any(|d| d.name.eq_ignore_ascii_case(&row.name) && d.running == Some(expected)) { break true; }
+                            if std::time::Instant::now() >= deadline { break false; }
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        };
                         if !verified { return Err("WSL accepted the operation but the resulting state could not be verified.".into()); }
                         Ok(format!("{}: {}", row.name, if expected { "running" } else { "stopped" }))
                     })

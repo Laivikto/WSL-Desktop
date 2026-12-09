@@ -109,6 +109,9 @@ pub(super) fn compressed_extension(path: &Path) -> Result<bool, String> {
 pub(super) fn matches_gzip(path: &Path) -> Result<bool, String> {
     let mut bytes = [0; 2];
     let mut file = File::open(path).map_err(archive_error)?;
+    // A short file cannot carry the magic number; report that instead of
+    // surfacing a raw `failed to fill whole buffer` from read_exact.
+    if file.metadata().map_err(archive_error)?.len() < 2 { return Ok(false); }
     file.read_exact(&mut bytes).map_err(archive_error)?;
     Ok(bytes == [0x1f, 0x8b])
 }

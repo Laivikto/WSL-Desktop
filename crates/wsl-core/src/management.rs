@@ -17,11 +17,6 @@ pub enum Management<'a> {
     VsCode { distro: &'a str },
     VsCodeAt { distro: &'a str, executable: &'a str },
     Hermes { distro: &'a str },
-    MakeDefault { distro: &'a str },
-    Format { distro: &'a str },
-    Unregister { distro: &'a str, confirmation: &'a str },
-    ReadDefaultUser { distro: &'a str },
-    SetDefaultUser { distro: &'a str, user: &'a str },
 }
 
 pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<String, String> {
@@ -33,10 +28,11 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             Ok(if config.is_empty() {
                 format!("{} · 当前使用 WSL 默认资源设置。", path.display())
             } else {
-                format!("{}\n{}", path.display(), config.lines().filter(|line| {
-                    let key = line.split_once('=').map(|(key, _)| key.trim().to_ascii_lowercase());
-                    matches!(key.as_deref(), Some("processors" | "memory" | "swap"))
-                }).collect::<Vec<_>>().join("\n"))
+                let values = ["processors", "memory", "swap"].into_iter()
+                    .filter_map(|key| read_wsl2_value(&config, key).map(|value| format!("{key}={value}")))
+                    .collect::<Vec<_>>();
+                if values.is_empty() { format!("{} · 当前使用 WSL 默认资源设置。", path.display()) }
+                else { format!("{}\n{}", path.display(), values.join("\n")) }
             })
         }
         Management::WslAutoProxy(value) => {
@@ -85,6 +81,13 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 return Err("移动需要已停止的 WSL 2 发行版。".into());
             }
             let target = new_directory(destination)?;
+            // The VHDX is copied before the old one is dropped, so the target
+            // volume must hold the whole disk; fail now, not after the copy.
+            if let Ok(disk) = storage(&row.name) {
+                if let Ok(length) = fs::metadata(disk.join("ext4.vhdx")).map(|meta| meta.len()) {
+                    archive::ensure_space(target.parent().ok_or("找不到移动目标的上级目录。")?, length, "移动")?;
+                }
+            }
             task.phase("正在移动发行版，由 WSL 管理磁盘文件", false);
             run_wsl_for(&["--manage", &row.name, "--move", path_text(&target)?], long)?;
             Ok(format!("移动已完成。当前注册目录：{}", storage(&row.name)?.display()))
@@ -118,6 +121,12 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 }
             }
             let stage = archive::Scratch::new(parent, if compressed { "backup.tar.gz" } else { "backup.tar" }, task)?;
+            // Prove the commit step can work before spending the export time:
+            // exFAT/FAT32 volumes reject hard links, and discovering that after
+            // an hour of streaming would waste the whole run.
+            if let Err(error) = probe_hard_link(stage.path(), parent) {
+                return Err(format!("目标磁盘无法提交备份文件，请换到 NTFS 分区。{error}"));
+            }
             if compressed {
                 archive::export_gzip(&row.name, stage.path(), level, task)?;
             } else {
@@ -192,15 +201,15 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             let service = ["ssh.service", "sshd.service"].into_iter().find(|service| {
                 run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", service]).is_ok()
             }).ok_or("发行版须启用 systemd 并安装 OpenSSH Server。")?;
+            let socket_name = if service == "sshd.service" { "sshd.socket" } else { "ssh.socket" };
             if mode != "status" {
-                let mut args = vec!["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, service];
-                if mode == "stop" && run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", "ssh.socket"]).is_ok() {
-                    args.push("ssh.socket");
+                if mode == "stop" && run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", socket_name]).is_ok() {
+                    run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", "stop", socket_name])?;
                 }
-                run_wsl(&args)?;
+                run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, service])?;
             }
             let state = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", service])?;
-            let socket = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", "ssh.socket"])
+            let socket = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", socket_name])
                 .unwrap_or_default();
             if mode == "start" && state.trim() != "active" { return Err(format!("SSH 未进入运行状态：{}", state.trim())); }
             if mode == "stop" && (state.trim() != "inactive" || socket.trim() == "active") {
@@ -235,13 +244,18 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
         Management::VsCodeAt { distro, executable } => {
             let row = instance(distro)?;
             let path = code_executable(Some(executable.trim()))?;
+            let extension = ensure_wsl_extension(&path);
             let encoded: String = row.name.bytes().map(|b| {
                 if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() }
                 else { format!("%{b:02X}") }
             }).collect();
             Command::new(&path).arg("--folder-uri").arg(format!("vscode-remote://wsl+{encoded}/"))
                 .spawn().map_err(io_error)?;
-            Ok(format!("已用 {} 向 VS Code 发出连接请求。", path.display()))
+            Ok(match extension {
+                Ok(true) => format!("已用 {} 向 VS Code 发出连接请求，WSL 扩展已安装。", path.display()),
+                Ok(false) => format!("已用 {} 向 VS Code 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 ms-vscode-remote.remote-wsl，否则无法连接。", path.display()),
+                Err(error) => format!("已用 {} 向 VS Code 发出连接请求。无法确认 WSL 扩展：{error}", path.display()),
+            })
         }
         Management::Hermes { distro } => {
             if !distro.eq_ignore_ascii_case(crate::hermes::DISTRO) {
@@ -249,37 +263,6 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             }
             crate::hermes::terminal()?;
             Ok("已打开 Hermes-Agent 专用终端。".into())
-        }
-        Management::MakeDefault { distro } => {
-            let row = instance(distro)?;
-            super::set_default(&row.name)?;
-            Ok(format!("「{}」已设为默认发行版。直接运行 wsl 将进入该实例。", row.name))
-        }
-        Management::Format { distro } => {
-            let row = instance(distro)?;
-            if row.running != Some(false) {
-                return Err("格式化会清空发行版内所有 Linux 数据，请先停止该发行版并确认已备份。".into());
-            }
-            super::format_distro(&row.name)?;
-            Ok(format!("「{}」的文件系统已重新格式化。首次启动时会重新初始化。", row.name))
-        }
-        Management::Unregister { distro, confirmation } => {
-            let row = instance(distro)?;
-            super::unregister(&row.name, confirmation)?;
-            Ok(format!("「{}」已注销并从 WSL 移除。", row.name))
-        }
-        Management::ReadDefaultUser { distro } => {
-            let row = instance(distro)?;
-            let user = super::default_user(&row.name)?;
-            Ok(match user {
-                Some(user) => format!("「{}」的默认登录用户：{user}", row.name),
-                None => format!("「{}」未在 /etc/wsl.conf 中设置默认用户，当前使用发行版镜像自带的默认账号。", row.name),
-            })
-        }
-        Management::SetDefaultUser { distro, user } => {
-            let row = instance(distro)?;
-            super::set_default_user(&row.name, user)?;
-            Ok(format!("「{}」的默认登录用户已设为 {}。重新启动该发行版后生效。", row.name, user.trim()))
         }
     }
 }
@@ -297,8 +280,8 @@ fn code_executable(override_path: Option<&str>) -> Result<PathBuf, String> {
         if !path.is_file() {
             return Err(format!("指定的 Code.exe 不存在：{}", path.display()));
         }
-        if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Code.exe")) {
-            return Err("请选择名为 Code.exe 的文件。".into());
+        if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Code.exe") || name.eq_ignore_ascii_case("Code - Insiders.exe")) {
+            return Err("请选择 VS Code 或 VS Code Insiders 的可执行文件。".into());
         }
         return Ok(path);
     }
@@ -318,14 +301,35 @@ fn code_executable(override_path: Option<&str>) -> Result<PathBuf, String> {
 
 /// Ask VS Code whether the WSL extension is installed.
 fn ensure_wsl_extension(executable: &Path) -> Result<bool, String> {
-    let output = Command::new(executable)
-        .args(["--list-extensions", "--show-versions"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("无法运行 VS Code 扩展查询：{error}"))?;
-    if !output.status.success() { return Err("VS Code 扩展查询没有成功返回。".into()); }
-    let listing = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    // `Code.exe` is a GUI-subsystem binary: a command-line query through it can
+    // pop a window or hang. The CLI shim next to it runs headless.
+    let query = cli_shim(executable).unwrap_or_else(|| executable.to_path_buf());
+    let mut command = Command::new(&query);
+    command.args(["--list-extensions", "--show-versions"]).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; command.creation_flags(0x0800_0000); }
+    let mut child = crate::ManagedChild::spawn(&mut command).map_err(|error| format!("无法运行 VS Code 扩展查询：{error}"))?;
+    let mut pipe = child.take_stdout().ok_or("无法读取 VS Code 扩展列表。")?;
+    let reader = std::thread::spawn(move || { let mut bytes = Vec::new(); let _ = pipe.read_to_end(&mut bytes); bytes });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(io_error)? { break status; }
+        if start.elapsed() >= Duration::from_secs(15) { child.stop(); let _ = reader.join(); return Err("VS Code 扩展查询超时。".into()); }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() { return Err("VS Code 扩展查询没有成功返回。".into()); }
+    let listing = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
     Ok(listing.lines().any(|line| line.trim_start().starts_with("ms-vscode-remote.remote-wsl")))
+}
+
+/// Locate the command-line shim (`bin\code.cmd`) that ships beside `Code.exe`.
+fn cli_shim(executable: &Path) -> Option<PathBuf> {
+    let folder = executable.parent()?;
+    let candidates = ["code.cmd", "code-insiders.cmd"];
+    candidates.iter().map(|name| folder.join("bin").join(name))
+        .find(|path| path.is_file())
 }
 
 /// Read the SSH listen address/port and the addresses the guest holds, then
@@ -333,18 +337,23 @@ fn ensure_wsl_extension(executable: &Path) -> Result<bool, String> {
 fn ssh_listener(name: &str) -> Result<String, String> {
     // `ss -Hltn` prints: State Recv-Q Send-Q Local-Address Peer-Address
     // `ip -4 -o addr` prints: N: iface inet A.B.C.D/len brd ... scope ...
+    // `sshd -T` is the authoritative view: it already merges
+    // `sshd_config.d/*.conf`, so it reports the real ports and addresses.
     let raw = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
         "if command -v ss >/dev/null 2>&1; then printf 'SS\\n'; ss -Hltn 2>/dev/null; fi; \
          if command -v ip >/dev/null 2>&1; then printf 'IP\\n'; ip -4 -o addr show scope global 2>/dev/null; fi; \
-         if [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi"])?;
+         if command -v sshd >/dev/null 2>&1; then printf 'CFG\\n'; sshd -T 2>/dev/null; \
+         elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi"])?;
     Ok(summarise_listeners(&raw))
 }
 
-/// Turn raw `ss`/`ip`/`sshd_config` output into a human-readable summary.
+/// Turn raw `ss`/`ip`/`sshd -T` output into a human-readable summary.
 fn summarise_listeners(raw: &str) -> String {
-    let mut binds: Vec<String> = Vec::new();
+    // Every TCP listener as `address:port`; only the SSH ports matter below.
+    let mut listeners: Vec<String> = Vec::new();
     let mut addresses: Vec<String> = Vec::new();
     let mut ports: Vec<String> = Vec::new();
+    let mut listen_addresses: Vec<String> = Vec::new();
     let mut section = "";
     for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
         match line {
@@ -357,7 +366,7 @@ fn summarise_listeners(raw: &str) -> String {
                 if let Some(local) = line.split_whitespace().nth(3) {
                     let (address, port) = local.rsplit_once(':').unwrap_or((local, "22"));
                     if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
-                        binds.push(format!("{address}:{port}"));
+                        listeners.push(format!("{address}:{port}"));
                     }
                 }
             }
@@ -382,23 +391,45 @@ fn summarise_listeners(raw: &str) -> String {
             "CFG" => {
                 let lower = line.to_ascii_lowercase();
                 if let Some(port) = lower.strip_prefix("port").and_then(|rest| rest.split_whitespace().next()) {
-                    ports.push(port.to_owned());
+                    if port.bytes().all(|b| b.is_ascii_digit()) { ports.push(port.to_owned()); }
                 } else if let Some(address) = lower.strip_prefix("listenaddress").and_then(|rest| rest.split_whitespace().next()) {
-                    if !address.is_empty() { binds.push(address.to_owned()); }
+                    listen_addresses.push(address.to_owned());
                 }
             }
             _ => {}
         }
     }
-    let port = ports.first().cloned().unwrap_or_else(|| "22".to_owned());
+    // Without a config view assume the well-known SSH port, so a random
+    // service listening on 3000 cannot be mistaken for sshd.
+    if ports.is_empty() { ports.push("22".into()); }
+    let matches_ssh = |candidate: &str| {
+        candidate.rsplit_once(':').is_some_and(|(_, port)| ports.iter().any(|known| known == port))
+    };
+    // Only listeners on an SSH port say anything about sshd's reachability.
+    let binds: Vec<&String> = listeners.iter().filter(|bind| matches_ssh(bind)).collect();
+
     let mut parts = Vec::new();
     if !addresses.is_empty() {
-        let hosts: Vec<String> = addresses.iter().map(|ip| format!("{ip}:{port}")).collect();
+        let hosts: Vec<String> = ports.iter().flat_map(|port| {
+            addresses.iter().map(move |ip| format!("{ip}:{port}"))
+        }).collect();
         parts.push(format!("发行版内地址 {}", hosts.join("、")));
     }
-    let loopback_only = !binds.is_empty()
-        && !binds.iter().any(|bind| bind.contains("0.0.0.0") || bind.contains("[::]") || bind.starts_with("[::]"))
-        && binds.iter().any(|bind| bind.contains("127.0.0.1") || bind.contains("::1"));
+
+    // `ss` renders a wildcard bind as `0.0.0.0`, `*` or `[::]` depending on the
+    // iproute2 build, so all three mean "listening everywhere".
+    let host_of = |bind: &str| bind.rsplit_once(':').map_or(bind, |(host, _)| host).to_owned();
+    let wildcard = |bind: &str| matches!(host_of(bind).as_str(), "0.0.0.0" | "*" | "[::]" | "::");
+    let loopback = |bind: &str| {
+        let host = host_of(bind);
+        host.starts_with("127.") || matches!(host.as_str(), "[::1]" | "::1")
+    };
+    let configured_wildcard = listen_addresses.iter().any(|address| {
+        matches!(address.as_str(), "0.0.0.0" | "*" | "[::]" | "::")
+    });
+    let loopback_only = !binds.is_empty() && !configured_wildcard
+        && !binds.iter().any(|bind| wildcard(bind))
+        && binds.iter().any(|bind| loopback(bind));
     if loopback_only {
         parts.push("只监听回环地址，发行版外的客户端无法连接。请把 /etc/ssh/sshd_config 的 ListenAddress 改为 0.0.0.0 后重启 ssh 服务。".into());
     }
@@ -430,8 +461,12 @@ fn clone_virtual_disk(
     source.rewind().map_err(io_error)?;
 
     let parent = target.parent().ok_or("找不到克隆目标的上级目录。")?;
+    // Track the staging disk in the journal like every other large temporary:
+    // a crash mid-copy would otherwise leave tens of GiB orphaned forever.
     let mut staging = tempfile::Builder::new().prefix("wsl-clone-").suffix(".vhdx.part")
         .tempfile_in(parent).map_err(io_error)?;
+    let staging_path = staging.path().to_owned();
+    (task.scratch)(&staging_path, false)?;
     archive::copy_virtual_disk(&mut source, staging.as_file_mut(), task)?;
     drop(source);
 
@@ -444,9 +479,12 @@ fn clone_virtual_disk(
         Ok(disk) => drop(disk),
         Err(error) => {
             let _ = fs::remove_dir(target);
-            return Err(format!("无法保存克隆磁盘：{error}"));
+            return Err(format!("无法保存克隆磁盘：{}", error.error));
         }
     }
+    // The staging path no longer exists; the journal entry for it must be
+    // cleared so a later cleanup cannot touch the committed disk.
+    (task.scratch)(&staging_path, true)?;
     run_wsl_for(&["--import-in-place", name, disk_arg], Duration::from_secs(3600))
         .map_err(|error| format!("导入未完成。克隆磁盘已保留在 {}，请核对注册状态后再处理。\n{error}", destination.display()))?;
     task.phase("正在核对新发行版和磁盘位置", false);
@@ -477,6 +515,23 @@ fn storage(name: &str) -> Result<PathBuf, String> {
 fn storage(_: &str) -> Result<PathBuf, String> { Err("仅支持 Windows。".into()) }
 
 fn io_error(error: impl std::fmt::Display) -> String { error.to_string() }
+
+/// Check that `parent` can hold a hard link to `file` without creating a
+/// permanent artifact. The probe link is removed immediately.
+fn probe_hard_link(file: &Path, parent: &Path) -> Result<(), String> {
+    let probe = parent.join(format!(".wsl-desktop-link-probe-{}", std::process::id()));
+    let _ = fs::remove_file(&probe);
+    match fs::hard_link(file, &probe) {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&probe);
+            Err(io_error(error))
+        }
+    }
+}
 
 /// Render a byte count with a unit that keeps the number readable.
 fn format_bytes(bytes: u64) -> String {
@@ -530,6 +585,7 @@ fn import_archive(
 ) -> Result<String, String> {
     task.phase("正在读取备份格式", false);
     if !source.is_file() { return Err("找不到指定的备份文件。".into()); }
+    if fs::metadata(source).map_err(io_error)?.len() == 0 { return Err("备份文件为空。".into()); }
     let mut decompressed;
     let scratch = if scratch.is_none() && archive::matches_gzip(source)? {
         decompressed = archive::Scratch::new(target.parent().ok_or("找不到还原目标的上级目录。")?, "restore.tar", task)?;
@@ -565,10 +621,10 @@ fn import_archive(
 /// Prove a freshly imported distribution can actually boot and read its root.
 /// A registered name alone does not guarantee the filesystem unpacked cleanly.
 fn verify_restored(name: &str) -> Result<(), String> {
-    let detail = format!("\n如果启动仍然失败，请检查备份是否完整，并核对目标目录中的 VHDX 文件。");
+    let detail = "\n如果启动仍然失败，请检查备份是否完整，并核对目标目录中的 VHDX 文件。";
     let output = run_wsl_for(
-        &["--distribution", name, "--exec", "/bin/sh", "-c",
-          "test -r /etc/os-release && printf 'os-release\\n'; if [ -d /bin ] || [ -d /usr/bin ]; then printf 'bin\\n'; fi; id -u"],
+        &["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
+          "{ test -r /etc/os-release || test -r /usr/lib/os-release; } && printf 'os-release\\n'; if [ -d /bin ] || [ -d /usr/bin ]; then printf 'bin\\n'; fi; id -u"],
         Duration::from_secs(180),
     ).map_err(|error| format!("「{name}」已注册，但启动校验失败。{detail}\n{error}"))?;
     let has_os_release = output.contains("os-release");
@@ -601,11 +657,37 @@ fn global_config() -> Result<PathBuf, String> {
 }
 
 fn read_config(path: &Path) -> Result<String, String> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(content),
+    match fs::read(path) {
+        // `.wslconfig` is accepted by WSL as UTF-16 as well, and Notepad writes
+        // that encoding on some systems, so decode instead of assuming UTF-8.
+        Ok(bytes) => Ok(decode_config(&bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(format!("无法读取 .wslconfig：{error}")),
     }
+}
+
+/// Decode a `.wslconfig` payload written as UTF-16LE/BE or UTF-8, with or
+/// without a BOM, keeping a leading BOM so a rewrite round-trips the encoding.
+fn decode_config(bytes: &[u8]) -> String {
+    let (bom, body) = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        ("\u{feff}", rest)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        ("\u{feff}", rest)
+    } else {
+        ("", bytes)
+    };
+    let big_endian = bytes.starts_with(&[0xFE, 0xFF]);
+    // A UTF-16LE BOM settles the encoding; otherwise sniff the first bytes.
+    let is_utf16 = !bom.is_empty() || super::looks_utf16(bytes);
+    if !is_utf16 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let units: Vec<u16> = if big_endian {
+        body.as_chunks::<2>().0.iter().map(|pair| u16::from_be_bytes(*pair)).collect()
+    } else {
+        super::utf16_units(body)
+    };
+    format!("{bom}{}", String::from_utf16_lossy(&units))
 }
 
 fn write_config(path: &Path, parent: &Path, updated: &str, original: &str) -> Result<(), String> {
@@ -628,6 +710,9 @@ fn save_wsl2(path: &Path, current: &str, updated: &str, label: &str) -> Result<S
         return Err(".wslconfig 已被修改，请重新读取后保存。".into());
     }
     let backup = if path.exists() && updated != current {
+        // Keep a bounded history instead of one permanent file per edit, which
+        // previously accumulated in the user profile without limit.
+        prune_config_backups(parent, CONFIG_BACKUP_KEEP);
         let mut backup = tempfile::Builder::new().prefix(".wslconfig.backup-")
             .tempfile_in(parent).map_err(io_error)?;
         backup.write_all(current.as_bytes()).map_err(io_error)?;
@@ -640,8 +725,32 @@ fn save_wsl2(path: &Path, current: &str, updated: &str, label: &str) -> Result<S
     Ok(message)
 }
 
-fn read_wsl2_value(config: &str, name: &str) -> Option<String> {
-    let mut in_wsl2 = false;
+/// How many `.wslconfig.backup-*` files to retain next to the config.
+const CONFIG_BACKUP_KEEP: usize = 5;
+
+/// Delete the oldest config backups beyond `keep`, so editing resources or the
+/// proxy does not leave an unbounded pile of files in the user profile.
+fn prune_config_backups(parent: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = entries.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with(".wslconfig.backup-") { return None; }
+        if !entry.file_type().ok()?.is_file() { return None; }
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        Some((modified, entry.path()))
+    }).collect();
+    if backups.len() < keep { return; }
+    backups.sort_by_key(|(modified, _)| *modified);
+    // Remove everything older than the newest `keep` files.
+    let excess = backups.len().saturating_sub(keep.saturating_sub(1));
+    for (_, path) in backups.into_iter().take(excess) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn read_wsl2_value(config: &str, name: &str) -> Option<String> {    let mut in_wsl2 = false;
     let mut value = None;
     for line in config.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.starts_with('[') && line.contains(']') {
@@ -656,7 +765,9 @@ fn read_wsl2_value(config: &str, name: &str) -> Option<String> {
 }
 
 fn wsl2_header(line: &str) -> bool {
-    line.split_once(']').is_some_and(|(header, _)| header.eq_ignore_ascii_case("[wsl2"))
+    // `[wsl2]`, `[ wsl2 ]` and `[wsl2] ; comment` all name the same section.
+    let Some((header, _)) = line.split_once(']') else { return false };
+    header.trim_start().trim_start_matches('[').trim().eq_ignore_ascii_case("wsl2")
 }
 
 fn update_wsl2(original: &str, values: &[(&str, String)]) -> Result<String, String> {
@@ -732,6 +843,40 @@ mod tests {
     }
 
     #[test]
+    fn reads_utf16_and_spaced_headers_from_wslconfig() {
+        // Notepad writes UTF-16LE; the old reader failed outright on it.
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "[ wsl2 ]\r\nmemory=8GB\r\n".encode_utf16() { bytes.extend_from_slice(&unit.to_le_bytes()); }
+        let text = decode_config(&bytes);
+        assert!(text.contains("memory=8GB"), "{text}");
+        assert_eq!(read_wsl2_value(&text, "memory").as_deref(), Some("8GB"));
+        // Section headers tolerate inner spaces and trailing comments.
+        assert!(wsl2_header("[ wsl2 ]"));
+        assert!(wsl2_header("[WSL2] ; resources"));
+        assert!(!wsl2_header("[experimental]"));
+        // UTF-8 without a BOM still reads as before.
+        assert_eq!(read_wsl2_value("[wsl2]\nswap=0GB\n", "swap").as_deref(), Some("0GB"));
+    }
+
+    #[test]
+    fn prunes_old_config_backups_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..8 {
+            let path = dir.path().join(format!(".wslconfig.backup-{index:06}"));
+            fs::write(&path, b"old").unwrap();
+            // Stagger the timestamps so the age ordering is deterministic.
+            let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(index);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        }
+        prune_config_backups(dir.path(), 5);
+        let kept = fs::read_dir(dir.path()).unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with(".wslconfig.backup-"))
+            .count();
+        assert_eq!(kept, 4, "should leave room for one more backup");
+    }
+
+    #[test]
     fn summarises_ssh_listeners_from_real_command_shapes() {
         // Verbatim shape captured from `ss -Hltn` and `ip -4 -o addr` on a real
         // Ubuntu guest: address is ss column 4, ip field follows "inet".
@@ -762,5 +907,35 @@ mod tests {
 
         // Nothing recognisable must produce a clear message, not an empty tail.
         assert!(summarise_listeners("").contains("未能读取监听地址"));
+    }
+
+    #[test]
+    fn ignores_non_ssh_listeners_and_understands_wildcard_binds() {
+        // A service on 3000 must not make sshd look reachable on every address.
+        let noisy = "SS\nLISTEN 0 128 0.0.0.0:3000 0.0.0.0:*\n\
+                     LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\n\
+                     IP\n6: eth3 inet 192.168.0.110/24 brd 192.168.0.255 scope global eth3\n";
+        assert!(summarise_listeners(noisy).contains("只监听回环"), "3000 is not sshd");
+
+        // Modern iproute2 prints the wildcard bind as `*:22`.
+        let wildcard = "SS\nLISTEN 0 128 *:22 0.0.0.0:*\n\
+                        LISTEN 0 128 127.0.0.1:3000 0.0.0.0:*\n\
+                        IP\n6: eth3 inet 192.168.0.110/24 brd 192.168.0.255 scope global eth3\n";
+        assert!(!summarise_listeners(wildcard).contains("只监听回环"), "*:22 is a wildcard bind");
+
+        // `sshd -T` with a drop-in override: the real port is 2222, so a
+        // listener on 22 says nothing about sshd.
+        let dropin = "CFG\nport 2222\nlistenaddress 127.0.0.1:2222\n\
+                      SS\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n\
+                      IP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
+        let text = summarise_listeners(dropin);
+        assert!(text.contains("10.0.0.7:2222"), "{text}");
+        assert!(!text.contains("只监听回环"), "no listener on 2222 is reported at all");
+
+        // A listener that only exists on the configured port is reported.
+        let bound = "CFG\nport 2222\nlistenaddress 127.0.0.1:2222\n\
+                     SS\nLISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n\
+                     IP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
+        assert!(summarise_listeners(bound).contains("只监听回环"), "{bound}");
     }
 }

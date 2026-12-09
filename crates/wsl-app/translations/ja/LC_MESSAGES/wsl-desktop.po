@@ -1,4 +1,4 @@
-msgid ""
+﻿msgid ""
 msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Language: ja\n"
@@ -575,9 +575,6 @@ msgstr "任意：Code.exe の完全なパス。空欄なら自動検出"
 
 msgid "用自定义路径打开"
 msgstr "指定パスで開く"
-
-msgid "等待中 · "
-msgstr "待機中 · "
 
 msgid "选 Code.exe…"
 msgstr "Code.exe を選択…"

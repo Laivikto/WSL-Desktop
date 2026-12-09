@@ -2,7 +2,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     net::Ipv6Addr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -37,7 +37,8 @@ impl Profile {
                     if !username.is_empty() || !password.is_empty() {
                         return Err("请使用地址内的凭据或下方的账号和密码输入框。".into());
                     }
-                    let (user, secret) = userinfo.split_once(':').ok_or("地址中的凭据格式为 用户名:密码@主机:端口。")?;
+                    let (user, secret) = userinfo.split_once(':')
+                        .unwrap_or((userinfo, ""));
                     profile.address = proxy_endpoint(&format!("{scheme}://{endpoint}"))?;
                     (decode_credential(user)?, decode_credential(secret)?)
                 } else {
@@ -103,15 +104,13 @@ impl Profile {
 
     pub fn probe(&self) -> Result<String, String> {
         let started = Instant::now();
-        let mut command;
-        let route;
-        if self.mode == 1 {
-            command = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
+        let (mut command, route) = if self.mode == 1 {
+            let mut command = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
             command.args(["-NoProfile", "-NonInteractive", "-Command", SYSTEM_PROBE])
                 .env("WSL_DESKTOP_PROXY_TEST_URL", &self.test_url);
-            route = "Windows 系统设置";
+            (command, "Windows 系统设置")
         } else {
-            command = background(system_root().join("curl.exe"));
+            let mut command = background(system_root().join("curl.exe"));
             command.args(["--disable", "--silent", "--show-error", "--head", "--connect-timeout", "6",
                 "--max-time", "12", "--output", "NUL", "--write-out", "%{http_code}\t%{proxy_used}\t%{http_connect}",
                 "--proto", "=http,https", "--globoff"]);
@@ -124,15 +123,15 @@ impl Profile {
                 command.args(["--noproxy", "*"]);
             }
             command.args(["--", &self.test_url]);
-            route = "直连";
-        }
+            (command, "直连")
+        };
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| format!("无法启动 Windows 连接测试：{error}"))?;
         let wrote_config = child.stdin.take().map(|mut input| {
             let credential = format!("{}:{}", self.username, self.password).replace('\\', "\\\\").replace('"', "\\\"");
             writeln!(input, "proxy-user = \"{credential}\"")
         });
-        let output = child.wait_with_output().map_err(|error| format!("无法读取连接测试结果：{error}"))?;
+        let output = wait_bounded(&mut child, PROBE_TIMEOUT)?;
         if wrote_config.is_some_and(|result| result.is_err()) {
             return Err("无法向连接测试进程传递代理凭据。".into());
         }
@@ -184,6 +183,33 @@ fn system_root() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32")
 }
 
+/// Hard wall for the whole probe, so a stalled DNS lookup or a cold PowerShell
+/// start cannot block the worker thread indefinitely.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Collect a child's output, killing it once `limit` elapses.
+fn wait_bounded(child: &mut std::process::Child, limit: std::time::Duration) -> Result<Output, String> {
+    let started = Instant::now();
+    loop {
+        if child.try_wait().map_err(|error| format!("无法读取连接测试结果：{error}"))?.is_some() {
+            // The pipes are still open, so drain them instead of taking the
+            // child by value (`wait_with_output` would move it out).
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = child.stdout.take() { let _ = pipe.read_to_end(&mut stdout); }
+            if let Some(mut pipe) = child.stderr.take() { let _ = pipe.read_to_end(&mut stderr); }
+            let status = child.wait().map_err(|error| format!("无法读取连接测试结果：{error}"))?;
+            return Ok(Output { status, stdout, stderr });
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("连接测试超时，请检查网络或代理是否响应。".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn background(path: PathBuf) -> Command {
     let mut command = Command::new(path);
     command.stdin(Stdio::null());
@@ -197,11 +223,22 @@ fn background(path: PathBuf) -> Command {
 
 const SYSTEM_PROBE: &str = r#"
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 defaults to TLS 1.0 in some configurations, which the
+# test target refuses; enable modern protocols before the request.
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = `
+        [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls13
+} catch {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+}
 $request = [System.Net.WebRequest]::Create($env:WSL_DESKTOP_PROXY_TEST_URL)
 $request.Method = 'HEAD'
 $request.Timeout = 9000
 $request.AllowAutoRedirect = $false
 $request.Proxy = [System.Net.WebRequest]::GetSystemWebProxy()
+# Authenticated corporate proxies need the interactive credentials; without
+# this the probe reports a bare 407 even though the proxy is configured.
+$request.Proxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials
 try {
     $response = $request.GetResponse()
     try { [Console]::Write([int]$response.StatusCode) } finally { $response.Dispose() }
@@ -225,7 +262,8 @@ fn http_status(output: &Output) -> Result<(u16, Option<bool>), String> {
         return Err("代理拒绝认证。请核对账号、密码和代理的认证方式。".into());
     }
     if output.status.success() {
-        if let Ok(code @ 200..=599) = status.parse::<u16>() { return Ok((code, proxy_used)); }
+        if let Ok(code @ 200..=399) = status.parse::<u16>() { return Ok((code, proxy_used)); }
+        if let Ok(code @ 400..=599) = status.parse::<u16>() { return Err(format!("服务器或代理返回 HTTP {code}，请检查代理和目标服务。")); }
     }
     let reason = match (output.status.code(), status) {
         (Some(5 | 6), _) | (_, "NameResolutionFailure" | "ProxyNameResolutionFailure") => "无法解析服务器或代理地址。",
@@ -288,10 +326,18 @@ fn normalize_bypass(value: &str) -> Result<String, String> {
     for entry in entries {
         let host = entry.strip_prefix("*.").or_else(|| entry.strip_prefix('.')).unwrap_or(entry);
         let ip = host.strip_prefix('[').and_then(|value| value.strip_suffix(']')).unwrap_or(host);
-        if valid_hostname(host) || ip.parse::<Ipv6Addr>().is_ok() {
+        // CIDR ranges such as `10.0.0.0/8` are valid bypass entries.
+        if let Some((network, bits)) = ip.split_once('/') {
+            let prefix = bits.parse::<u8>().ok();
+            let valid = network.parse::<std::net::Ipv4Addr>().map(|_| prefix.is_some_and(|bits| bits <= 32))
+                .or_else(|_| network.parse::<Ipv6Addr>().map(|_| prefix.is_some_and(|bits| bits <= 128)))
+                .unwrap_or(false);
+            if !valid { return Err("绕过名单中的网段格式无效，例如 10.0.0.0/8。".into()); }
+            normalized.push(format!("{network}/{bits}").to_ascii_lowercase());
+        } else if valid_hostname(host) || ip.parse::<Ipv6Addr>().is_ok() || ip.parse::<std::net::Ipv4Addr>().is_ok() {
             normalized.push(ip.trim_end_matches('.').to_ascii_lowercase());
         } else {
-            return Err("绕过名单请使用域名、IP 或单独的 *，条目之间用逗号分隔。".into());
+            return Err("绕过名单请使用域名、IP、网段或单独的 *，条目之间用逗号分隔。".into());
         }
     }
     Ok(normalized.join(","))
@@ -335,6 +381,19 @@ mod tests {
         assert!(parse_test_url("http://user:pass@localhost").is_err());
         assert!(decode_credential("broken%Q").is_err());
         assert!(Profile::from_inputs(2, "http://name:pass@localhost:80", "other", "", "", "").is_err());
+    }
+
+    #[test]
+    fn accepts_cidr_ranges_and_credentials_without_a_password() {
+        // CIDR ranges are standard bypass entries and used to be rejected.
+        assert_eq!(normalize_bypass("10.0.0.0/8, 192.168.0.0/16").unwrap(), "10.0.0.0/8,192.168.0.0/16".replace(", ", ","));
+        assert_eq!(normalize_bypass("::1/128").unwrap(), "::1/128");
+        assert!(normalize_bypass("10.0.0.0/33").is_err(), "prefix out of range");
+        assert!(normalize_bypass("example.com/8").is_err(), "not a network");
+        // A username without a password is allowed in the inline form too.
+        let profile = Profile::from_inputs(2, "http://name@localhost:80", "", "", "", "").unwrap();
+        assert_eq!(profile.username, "name");
+        assert!(profile.password.is_empty());
     }
 
     #[cfg(windows)]

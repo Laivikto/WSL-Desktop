@@ -315,6 +315,41 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Installing Hermes…",
             "Hermes をインストールしています…",
         ),
+        // ---- native file dialogs ----
+        "dialog.pick_backup" => ("选择备份文件", "Choose a backup file", "バックアップファイルを選択"),
+        "dialog.save_backup" => ("保存 WSL 备份", "Save a WSL backup", "WSL バックアップを保存"),
+        "dialog.pick_parent" => (
+            "选择新目录的上级文件夹",
+            "Choose the parent folder for the new directory",
+            "新しいディレクトリの親フォルダーを選択",
+        ),
+        "dialog.pick_log_dir" => ("选择日志目录", "Choose the log folder", "ログフォルダーを選択"),
+        "dialog.pick_install_parent" => (
+            "选择安装目录的上级文件夹",
+            "Choose the parent folder for the installation",
+            "インストール先の親フォルダーを選択",
+        ),
+        "dialog.pick_code" => ("选择 Code.exe", "Choose Code.exe", "Code.exe を選択"),
+        "dialog.filter_backup" => ("WSL 备份", "WSL backup", "WSL バックアップ"),
+        "dialog.filter_archive" => ("压缩归档", "Compressed archive", "圧縮アーカイブ"),
+        "dialog.filter_tar" => ("TAR 归档", "TAR archive", "TAR アーカイブ"),
+        "dialog.filter_vscode" => ("Visual Studio Code", "Visual Studio Code", "Visual Studio Code"),
+        // ---- backend result text ----
+        "proxy.saved" => (
+            "应用测试代理已保存。可点击「测试连接」验证。",
+            "The proxy for connection tests was saved. Use “Test connection” to verify it.",
+            "接続テスト用プロキシを保存しました。「接続テスト」で確認できます。",
+        ),
+        "distro.made_default" => (
+            "「{target}」已设为默认发行版。直接运行 wsl 将进入该实例。",
+            "“{target}” is now the default distribution. Running wsl enters it directly.",
+            "「{target}」を既定のディストリビューションに設定しました。wsl を実行するとこのインスタンスに入ります。",
+        ),
+        "distro.unregistered" => (
+            "「{target}」已注销并从 WSL 移除。",
+            "“{target}” was unregistered and removed from WSL.",
+            "「{target}」の登録を解除し、WSL から削除しました。",
+        ),
         "hermes.checking" => (
             "正在检测专用实例…",
             "Checking the dedicated instance…",
@@ -399,6 +434,11 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "正在读取「{target}」的系统信息…",
             "Reading system information for “{target}”…",
             "「{target}」のシステム情報を読み取っています…",
+        ),
+        "probe.starting" => (
+            "正在启动「{target}」并读取系统信息…",
+            "Starting “{target}” to read its system information…",
+            "「{target}」を起動してシステム情報を読み取っています…",
         ),
         "probe.recognized" => (
             "已识别「{target}」：{name}",

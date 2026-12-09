@@ -61,13 +61,29 @@ fn main() -> Result<(), slint::PlatformError> {
     let language = fs::read_to_string(&language_file).unwrap_or_default();
     let index = match language.trim() { "en" => 1, "ja" => 2, _ => 0 };
     if apply_language(&ui, index).is_err() { let _ = apply_language(&ui, 0); }
+    // The queue is opened further down; the language handler needs it to
+    // re-render the queue view, so it is registered through this slot.
+    type SharedQueue = Rc<RefCell<Result<queue::Queue, String>>>;
+    let language_queue: Rc<RefCell<Option<SharedQueue>>> = Rc::new(RefCell::new(None));
     let language_ui = ui.as_weak();
+    let language_data = data.clone();
+    let language_queue_slot = Rc::clone(&language_queue);
     ui.on_set_language(move |index| {
         let Some(window) = language_ui.upgrade() else { return };
         let result = apply_language(&window, index)
             .and_then(|code| save_language(&language_file, code).map_err(|error| error.to_string()));
         window.set_language_error(result.err().unwrap_or_default().into());
         window.invoke_refresh_tasks();
+        // Re-render the already-painted dynamic text: it was formatted in the
+        // previous language and otherwise stays stale until something changes.
+        if let Ok(settings) = logging::Settings::load(&language_data) {
+            window.set_log_summary(settings.summary().into());
+        }
+        if let Some(pending) = language_queue_slot.borrow().as_ref() {
+            if let Ok(queue) = pending.borrow().as_ref() {
+                update_queue_view(&window, queue);
+            }
+        }
     });
     let theme_mode = stored.lines()
         .find_map(|line| line.trim().strip_prefix("theme = "))
@@ -119,8 +135,8 @@ fn main() -> Result<(), slint::PlatformError> {
         Err(error) => ui.set_proxy_notice(i18n::t("proxy.read_failed", &[("error", &error)]).into()),
     }
 
-    let (sender, receive) = std::sync::mpsc::sync_channel(1);
     let refresh_ui = ui.as_weak();
+    let refresh_rows = Arc::clone(&current);
 
     let worker_log = data.clone();
     let run = Rc::new(move |action: Option<(String, Action)>, automatic: bool| {
@@ -136,7 +152,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
 
         let log = worker_log.clone();
-        let send = sender.clone();
+        let reply = refresh_ui.clone();
+        let rows = Arc::clone(&refresh_rows);
         std::thread::spawn(move || {
             let verify_state = match &action {
                 Some((name, Action::Start)) => Some((name.clone(), true)),
@@ -174,54 +191,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = logging::append_level(&log, logging::Level::Warn, error);
                 }
             }
-            let _ = send.send((result, action_error, fallback));
+            // Post the result straight to the UI thread: the previous 100 ms
+            // polling timer kept waking an idle window ~10 times a second.
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = reply.upgrade() else { return };
+                apply_refresh_result(&window, &rows, result, action_error, fallback);
+            });
         });
-    });
-
-    let reply = ui.as_weak();
-    let rows = Arc::clone(&current);
-    let poller = slint::Timer::default();
-    poller.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
-        let Ok((result, action_error, fallback)) = receive.try_recv() else { return };
-        let Some(window) = reply.upgrade() else { return };
-        window.set_busy(false);
-        let mut issue = action_error;
-        match result {
-            Ok(list) => { *rows.lock().unwrap() = list; }
-            Err(_) if fallback.is_some() && issue.is_none() => {
-                // The list header and each row already indicate unknown live status.
-                *rows.lock().unwrap() = fallback.unwrap();
-            }
-            Err(error) => {
-                let mut current = rows.lock().unwrap();
-                let error = if let Some(list) = fallback {
-                    *current = list;
-                    format!("正在显示本机登记的发行版，实时状态不可用。\n{error}")
-                } else if !current.is_empty() {
-                    for row in current.iter_mut() { row.running = None; }
-                    format!("正在显示上次查询的发行版，实时状态不可用。\n{error}")
-                } else {
-                    error
-                };
-                issue = Some(match issue {
-                    Some(action_error) => format!("{action_error}\n\n{error}"),
-                    None => error,
-                });
-            }
-        }
-        window.set_failed(issue.is_some());
-        let current = rows.lock().unwrap();
-        let pending_stop = window.get_pending_stop();
-        if !pending_stop.is_empty()
-            && !current.iter().any(|row| row.name == pending_stop.as_str() && row.running == Some(true))
-        {
-            window.set_pending_stop("".into());
-        }
-        show_rows(&window, &current);
-        if let Some(error) = issue {
-            window.set_failed(true);
-            window.set_message(i18n::notice(&error).into());
-        }
     });
     let weak = ui.as_weak();
     let query_rows = Arc::clone(&current);
@@ -392,10 +368,28 @@ fn main() -> Result<(), slint::PlatformError> {
         Ok(queue) => update_queue_view(&ui, queue),
         Err(error) => ui.set_queue_notice(i18n::notice(error).into()),
     }
+    // Publish the queue to the language handler now that it exists.
+    *language_queue.borrow_mut() = Some(Rc::clone(&pending));
+    // The id of the queue entry currently executing, and the callback that
+    // advances the queue. Both are wired after the queue helpers exist so the
+    // worker can settle a task without a polling timer.
+    type QueueStep = Rc<dyn Fn()>;
+    let in_flight = Rc::new(RefCell::new(None::<String>));
+    let next_queue: Rc<RefCell<Option<QueueStep>>> = Rc::new(RefCell::new(None));
     let start_management = Rc::new(move |request: ManagementRequest, dispatch_id: Option<String>| {
         let ManagementRequest { kind, name, first, second, third } = request;
         let Some(window) = manage_ui.upgrade() else { return };
-        if window.get_busy() { return; }
+        if window.get_busy() {
+            // Silently dropping the click looked like a dead button. Say why,
+            // and say where the work went if the queue took it instead.
+            let notice = if dispatch_id.is_some() || window.get_management_active() {
+                "已有任务在执行，这项操作已进入等待队列。"
+            } else {
+                "已有任务在执行，请等当前任务结束再操作。"
+            };
+            window.set_queue_notice(i18n::notice(notice).into());
+            return;
+        }
         window.set_busy(true);
         window.set_management_active(true);
         window.set_management_progress(-1.0);
@@ -499,6 +493,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let submit_pending = Rc::clone(&pending);
     let start_now = Rc::clone(&start_management);
     let submit_ui = ui.as_weak();
+    let submit_next = Rc::clone(&next_queue);
     let submit = Rc::new(move |request: ManagementRequest| {
         let Some(window) = submit_ui.upgrade() else { return };
         if request.description().is_none() {
@@ -518,7 +513,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
         };
+        drop(state);
         window.set_queue_notice(i18n::notice(&notice).into());
+        // Kick the queue immediately; no timer is running to notice the new job.
+        if let Some(next) = submit_next.borrow().as_ref() { next(); }
     });
     let manage_submit = Rc::clone(&submit);
     ui.on_manage(move |kind, name, first, second, third| {
@@ -560,11 +558,11 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
-    let in_flight = Rc::new(RefCell::new(None::<String>));
     let completing = Rc::clone(&in_flight);
     let completion_state = Rc::clone(&pending);
     let completion_ui = ui.as_weak();
     let completion_run = Rc::clone(&run);
+    let completion_next = Rc::clone(&next_queue);
     ui.on_queue_dispatched(move |id, recorded| {
         let Some(window) = completion_ui.upgrade() else { return };
         completing.borrow_mut().take();
@@ -588,10 +586,14 @@ fn main() -> Result<(), slint::PlatformError> {
         // A finished job may have registered or unregistered an instance, so
         // refresh now rather than waiting for the next timed tick.
         if recorded { completion_run(None, true); }
+        // Advance the queue here instead of relying on a repeating timer. A
+        // failed entry pauses the queue, so this call is a no-op in that case.
+        if let Some(next) = completion_next.borrow().as_ref() { next(); }
     });
     let resume_state = Rc::clone(&pending);
     let resume_data = data.clone();
     let resume_ui = ui.as_weak();
+    let resume_next = Rc::clone(&next_queue);
     ui.on_resume_queue(move || {
         let Some(window) = resume_ui.upgrade() else { return };
         let mut state = resume_state.borrow_mut();
@@ -604,6 +606,8 @@ fn main() -> Result<(), slint::PlatformError> {
             Err(error) => window.set_queue_notice(i18n::notice(&error).into()),
         }
         update_queue_view(&window, queue);
+        drop(state);
+        if let Some(next) = resume_next.borrow().as_ref() { next(); }
     });
     let remove_state = Rc::clone(&pending);
     let removing = Rc::clone(&in_flight);
@@ -622,23 +626,34 @@ fn main() -> Result<(), slint::PlatformError> {
         window.set_queue_notice(i18n::notice(&notice).into());
         update_queue_view(&window, queue);
     });
-    let scheduler = slint::Timer::default();
+    // The queue used to be drained by a 150 ms timer that woke an idle window
+    // forever. It is now scheduled only when there is work to look at: after an
+    // enqueue, after a resume, and after a task settles.
     let scheduler_ui = ui.as_weak();
-    scheduler.start(slint::TimerMode::Repeated, Duration::from_millis(150), move || {
-        let Some(window) = scheduler_ui.upgrade() else { return };
-        if window.get_busy() || in_flight.borrow().is_some() { return; }
-        let state = pending.borrow();
-        let Ok(queue) = state.as_ref() else { return };
-        if queue.paused { return; }
-        if let Some(entry) = queue.entries.front() {
-            if entry.request.kind == 13 && window.get_catalog_busy() { return; }
-            let entry = entry.clone();
-            *in_flight.borrow_mut() = Some(entry.id.clone());
-            window.set_queue_running(true);
-            update_queue_view(&window, queue);
-            start_management(entry.request, Some(entry.id));
-        }
-    });
+    let schedule_queue: Rc<dyn Fn()> = {
+        let in_flight = Rc::clone(&in_flight);
+        let pending = Rc::clone(&pending);
+        let start_management = Rc::clone(&start_management);
+        let ui = scheduler_ui.clone();
+        Rc::new(move || {
+            let Some(window) = ui.upgrade() else { return };
+            if window.get_busy() || in_flight.borrow().is_some() { return; }
+            let state = pending.borrow();
+            let Ok(queue) = state.as_ref() else { return };
+            if queue.paused { return; }
+            if let Some(entry) = queue.entries.front() {
+                if entry.request.kind == 13 && window.get_catalog_busy() { return; }
+                let entry = entry.clone();
+                *in_flight.borrow_mut() = Some(entry.id.clone());
+                window.set_queue_running(true);
+                update_queue_view(&window, queue);
+                start_management(entry.request, Some(entry.id));
+            }
+        })
+    };
+    // Run once at startup so a restored queue resumes without a timer.
+    *next_queue.borrow_mut() = Some(Rc::clone(&schedule_queue));
+    schedule_queue();
     let refresh_ui = ui.as_weak();
     ui.on_return_to_instances(move || {
         if let Some(window) = refresh_ui.upgrade() { window.set_page(0); }
@@ -688,7 +703,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let attended = window_is_attended();
         // Coming back to the foreground should not wait out the idle interval.
         if attended && !was_attended.get() {
-            *last_automatic.borrow_mut() = std::time::Instant::now() - ATTENDED_INTERVAL;
+            *last_automatic.borrow_mut() = std::time::Instant::now().checked_sub(ATTENDED_INTERVAL).unwrap_or_else(std::time::Instant::now);
         }
         was_attended.set(attended);
         let interval = if attended { ATTENDED_INTERVAL } else { IDLE_INTERVAL };
@@ -698,21 +713,6 @@ fn main() -> Result<(), slint::PlatformError> {
         automatic_run(None, true);
     });
 
-    let theme_ui = ui.as_weak();
-    let theme_prefs = preferences.clone();
-    ui.on_theme(move || {
-        let Some(window) = theme_ui.upgrade() else { return };
-        // Toggle pins an explicit mode rather than re-following the system.
-        let dark = !window.get_dark();
-        let mode = if dark { "dark" } else { "light" };
-        window.set_dark(dark);
-        window.set_theme_mode(mode.into());
-        apply_dark_titlebar(dark);
-        if let Err(error) = fs::write(&theme_prefs, format!("theme = {mode}\n")) {
-            window.set_failed(true);
-            window.set_message(i18n::t("theme.save_failed", &[("error", &error.to_string())]).into());
-        }
-    });
     let set_theme_ui = ui.as_weak();
     let set_theme_prefs = preferences.clone();
     ui.on_set_theme(move |mode| {
@@ -860,7 +860,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if kind == 1 {
                     profile.probe()
                 } else {
-                    profile.save(&folder).map(|()| "应用测试代理已保存。可点击「测试连接」验证。".into())
+                    profile.save(&folder).map(|()| i18n::t("proxy.saved", &[]))
                 }
             } else {
                 let value = match kind { 3 => Some(true), 4 => Some(false), _ => None };
@@ -888,11 +888,21 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = Arc::clone(&systems_state);
         let reply = probe_ui.clone();
         let rows_for_probe = Arc::clone(&probe_current);
-        window.set_message(i18n::t("probe.reading", &[("target", &target)]).into());
+        // `probe_system` starts a stopped distribution, so warn instead of
+        // silently undoing a stop the user just performed.
+        let was_stopped = rows_for_probe.lock().unwrap().iter()
+            .any(|row| row.name.eq_ignore_ascii_case(&target) && row.running == Some(false));
+        window.set_busy(true);
+        window.set_message(if was_stopped {
+            i18n::t("probe.starting", &[("target", &target)]).into()
+        } else {
+            i18n::t("probe.reading", &[("target", &target)]).into()
+        });
         std::thread::spawn(move || {
             let result = wsl_core::probe_system(&target);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
+                window.set_busy(false);
                 match result {
                     Ok(info) => {
                         let mut list = state.lock().unwrap();
@@ -911,6 +921,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_message(i18n::t("probe.recognized",
                             &[("target", &target), ("name", info.pretty_name.as_str())]).into());
                         show_rows(&window, &rows_for_probe.lock().unwrap());
+                        // The probe may have started the instance; resync the
+                        // running badge so it no longer claims "stopped".
+                        if was_stopped { window.invoke_refresh(); }
                     }
                     Err(error) => {
                         window.set_failed(true);
@@ -927,6 +940,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // into a one-shot worker thread.
     fn run_advanced<F>(ui: &Dashboard, work: F)
     where F: FnOnce() -> Result<String, String> + Send + 'static {
+        run_advanced_then(ui, work, |_| {});
+    }
+
+    /// Same as `run_advanced`, plus a UI-thread follow-up on success.
+    fn run_advanced_then<F, T>(ui: &Dashboard, work: F, after: T)
+    where F: FnOnce() -> Result<String, String> + Send + 'static,
+          T: FnOnce(&Dashboard) + Send + 'static {
         let Some(window) = ui.as_weak().upgrade() else { return };
         if window.get_busy() { return; }
         window.set_busy(true);
@@ -937,7 +957,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_busy(false);
+                let success = result.is_ok();
                 window.set_advanced_notice(i18n::notice(&result.unwrap_or_else(|error| error)).into());
+                if success {
+                    after(&window);
+                    window.invoke_refresh();
+                }
             });
         });
     }
@@ -947,7 +972,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let target = name.to_string();
         run_advanced(&window, move || {
             wsl_core::set_default(&target)?;
-            Ok(format!("「{target}」已设为默认发行版。直接运行 wsl 将进入该实例。"))
+            Ok(i18n::t("distro.made_default", &[("target", &target)]))
         });
     });
     let read_user_ui = ui.as_weak();
@@ -957,8 +982,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = read_user_ui.clone();
         run_advanced(&window, move || {
             let user = wsl_core::default_user(&target)?;
-            if let (Some(window), Some(user)) = (weak.upgrade(), user.as_ref()) {
-                window.set_default_user_input(user.as_str().into());
+            if let Some(value) = user.clone() {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_default_user_input(value.into());
+                    }
+                });
             }
             Ok(match user {
                 Some(user) => format!("「{target}」的默认登录用户：{user}"),
@@ -981,12 +1010,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = unregister_ui.upgrade() else { return };
         let target = name.to_string();
         let confirmation = confirmation.to_string();
-        run_advanced(&window, move || {
+        // Closing the panel matters: the removed distribution would otherwise
+        // stay on screen as if it still existed.
+        run_advanced_then(&window, move || {
             wsl_core::unregister(&target, &confirmation)?;
-            Ok(format!("「{target}」已注销并从 WSL 移除。"))
+            Ok(i18n::t("distro.unregistered", &[("target", &target)]))
+        }, |window| {
+            window.set_management_active(false);
+            window.set_advanced_distro("".into());
         });
     });
-
     run(None, false);
     ui.run()
 }
@@ -999,6 +1032,57 @@ mod scratch;
 mod logging;
 mod proxy;
 mod i18n;
+
+/// Apply a finished refresh query to the window and the shared row cache.
+///
+/// Called on the UI thread by the worker's `invoke_from_event_loop`, so an idle
+/// window performs no polling at all.
+fn apply_refresh_result(
+    window: &Dashboard,
+    rows: &Arc<Mutex<Vec<Distribution>>>,
+    result: Result<Vec<Distribution>, String>,
+    action_error: Option<String>,
+    fallback: Option<Vec<Distribution>>,
+) {
+    window.set_busy(false);
+    let mut issue = action_error;
+    match result {
+        Ok(list) => { *rows.lock().unwrap() = list; }
+        Err(_) if fallback.is_some() && issue.is_none() => {
+            // The list header and each row already indicate unknown live status.
+            *rows.lock().unwrap() = fallback.unwrap();
+        }
+        Err(error) => {
+            let mut current = rows.lock().unwrap();
+            let error = if let Some(list) = fallback {
+                *current = list;
+                format!("正在显示本机登记的发行版，实时状态不可用。\n{error}")
+            } else if !current.is_empty() {
+                for row in current.iter_mut() { row.running = None; }
+                format!("正在显示上次查询的发行版，实时状态不可用。\n{error}")
+            } else {
+                error
+            };
+            issue = Some(match issue {
+                Some(action_error) => format!("{action_error}\n\n{error}"),
+                None => error,
+            });
+        }
+    }
+    window.set_failed(issue.is_some());
+    let current = rows.lock().unwrap();
+    let pending_stop = window.get_pending_stop();
+    if !pending_stop.is_empty()
+        && !current.iter().any(|row| row.name == pending_stop.as_str() && row.running == Some(true))
+    {
+        window.set_pending_stop("".into());
+    }
+    show_rows(window, &current);
+    if let Some(error) = issue {
+        window.set_failed(true);
+        window.set_message(i18n::notice(&error).into());
+    }
+}
 
 fn apply_log_settings(window: &Dashboard, settings: &logging::Settings, populate: bool) {
     window.set_log_path(settings.folder.to_string_lossy().as_ref().into());
@@ -1040,13 +1124,18 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
         dialog = dialog.set_directory(parent);
     }
     let chosen = match kind {
-        0 => dialog.set_title("选择备份文件")
-            .add_filter("WSL 备份", &["tar", "gz", "tgz"]).pick_file()?,
+        0 => dialog.set_title(i18n::t("dialog.pick_backup", &[]))
+            // A bare `.gz` is not a WSL export and the backend rejects it, so do
+            // not offer it in the picker in the first place.
+            .add_filter(i18n::t("dialog.filter_backup", &[]), &["tar", "tar.gz", "tgz"])
+            .pick_file()?,
         1 => {
             let filename = current.file_name().and_then(|part| part.to_str()).unwrap_or("wsl-backup.tar.gz");
-            let file = dialog.set_title("保存 WSL 备份").set_file_name(filename)
-                .add_filter("压缩归档", &["tar.gz"]).add_filter("TAR 归档", &["tar"]).save_file()?;
-            if file.extension().is_none() {
+            let file = dialog.set_title(i18n::t("dialog.save_backup", &[])).set_file_name(filename)
+                .add_filter(i18n::t("dialog.filter_archive", &[]), &["tar.gz"])
+                .add_filter(i18n::t("dialog.filter_tar", &[]), &["tar"]).save_file()?;
+            let lower = file.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            if !lower.ends_with(".tar") && !lower.ends_with(".tar.gz") && !lower.ends_with(".tgz") {
                 let mut name = file.into_os_string();
                 name.push(".tar.gz");
                 PathBuf::from(name)
@@ -1055,7 +1144,7 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
             }
         }
         2 | 3 => {
-            let parent = dialog.set_title("选择新目录的上级文件夹").pick_folder()?;
+            let parent = dialog.set_title(i18n::t("dialog.pick_parent", &[])).pick_folder()?;
             let default = if kind == 2 { "WSL-移入" } else { "WSL-新实例" };
             let leaf = current.file_name().and_then(|part| part.to_str()).unwrap_or(default);
             let mut candidate = parent.join(leaf);
@@ -1067,11 +1156,11 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
         }
         4 => {
             if current.is_dir() { dialog = dialog.set_directory(current); }
-            dialog.set_title("选择日志目录").pick_folder()?
+            dialog.set_title(i18n::t("dialog.pick_log_dir", &[])).pick_folder()?
         }
         5 => {
             // Suggest a not-yet-existing child under the chosen folder.
-            let parent = dialog.set_title("选择安装目录的上级文件夹").pick_folder()?;
+            let parent = dialog.set_title(i18n::t("dialog.pick_install_parent", &[])).pick_folder()?;
             let mut candidate = parent.join("WSL-新发行版");
             if candidate.exists() {
                 candidate = (2..=1000).map(|number| parent.join(format!("WSL-新发行版-{number}")))
@@ -1083,8 +1172,8 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
             if current.is_file() {
                 if let Some(parent) = current.parent() { dialog = dialog.set_directory(parent); }
             }
-            dialog.set_title("选择 Code.exe")
-                .add_filter("Visual Studio Code", &["exe"])
+            dialog.set_title(i18n::t("dialog.pick_code", &[]))
+                .add_filter(i18n::t("dialog.filter_vscode", &[]), &["exe"])
                 .pick_file()?
         }
         _ => return None,
@@ -1435,6 +1524,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
         fn GlobalLock(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GlobalUnlock(memory: *mut core::ffi::c_void) -> i32;
+        fn GlobalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     }
     const GMEM_MOVEABLE: u32 = 0x0002;
     const CF_UNICODETEXT: u32 = 13;
@@ -1448,11 +1538,12 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
             let memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if memory.is_null() { return Err("无法分配剪贴板内存。".into()); }
             let target = GlobalLock(memory);
-            if target.is_null() { return Err("无法写入剪贴板内存。".into()); }
+            if target.is_null() { GlobalFree(memory); return Err("无法写入剪贴板内存。".into()); }
             std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, target as *mut u8, bytes);
             GlobalUnlock(memory);
             // Ownership transfers to the system on success, so do not free here.
             if SetClipboardData(CF_UNICODETEXT, memory).is_null() {
+                GlobalFree(memory);
                 return Err("无法设置剪贴板内容。".into());
             }
             Ok::<(), String>(())
@@ -1555,10 +1646,22 @@ fn window_is_attended() -> bool {
     !window_is_minimised() && window_is_foreground()
 }
 
+/// Log a one-off status line for the CLI self-check modes.
+///
+/// This used to write `logs/wsl-desktop.log` directly, which the UI never read,
+/// so `--check-wsl` and `--check-catalog` results were invisible in the log
+/// viewer. Route everything through the shared daily log instead.
 fn append_log(folder: &Path, status: &str) {
-    if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(folder.join("wsl-desktop.log")) {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-        let _ = writeln!(log, "{} {status}", now.as_secs());
+    // `folder` is `<data>/logs`; the shared writer expects `<data>`.
+    let data = folder.parent().unwrap_or(folder);
+    if let Err(error) = logging::append(data, status) {
+        // The log folder itself may be unwritable; fall back to the same file
+        // the shared writer would have used so the reason is not lost.
+        let fallback = folder.join("wsl-desktop.log");
+        if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(fallback) {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+            let _ = writeln!(log, "{} [WARN] {status}\\n日志目录不可写：{error}", now.as_secs());
+        }
     }
 }
 

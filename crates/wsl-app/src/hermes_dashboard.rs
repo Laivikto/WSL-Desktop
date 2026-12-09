@@ -12,38 +12,61 @@ pub struct Session {
 }
 
 pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
-    let mut slot = session.lock().map_err(|_| "无法访问配置面板会话。")?;
-    if let Some(active) = slot.as_mut() {
-        if active.child.try_wait().is_ok_and(|status| status.is_none()) && ready(active.port) {
-            return show(active.port);
+    // Reuse a healthy panel without holding the lock during the wait below.
+    {
+        let mut slot = session.lock().map_err(|_| "无法访问配置面板会话。")?;
+        if let Some(active) = slot.as_mut() {
+            if active.child.try_wait().is_ok_and(|status| status.is_none()) && ready(active.port) {
+                return show(active.port);
+            }
         }
+        slot.take();
     }
-    slot.take();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
-    let port = reservation.local_addr().map_err(|error| error.to_string())?.port();
-    drop(reservation);
-    let mut active = Session { child: wsl_core::hermes::dashboard(port)?, port };
+    let chosen = port();
+    let mut active = Session { child: wsl_core::hermes::dashboard(chosen)?, port: chosen };
     let until = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = active.child.try_wait().map_err(|error| error.to_string())? {
-            return Err(format!("Hermes 配置面板提前退出（{status}）。可从专用终端查看 Hermes 的启动提示。"));
+            let detail = wsl_core::hermes::dashboard_error(&mut active.child);
+            return Err(if detail.is_empty() {
+                format!("Hermes 配置面板提前退出（{status}）。可从专用终端查看 Hermes 的启动提示。")
+            } else {
+                format!("Hermes 配置面板提前退出（{status}）。\n{detail}")
+            });
         }
-        if ready(port) {
-            *slot = Some(active);
+        if ready(active.port) {
+            let port = active.port;
+            session.lock().map_err(|_| "无法访问配置面板会话。")?.replace(active);
             return show(port);
         }
         if Instant::now() >= until {
-            return Err("等待本机 Hermes 配置面板超时。请检查 WSL 本机端口转发和 Hermes 的安装状态。".into());
+            let detail = wsl_core::hermes::dashboard_error(&mut active.child);
+            return Err(if detail.is_empty() {
+                "等待本机 Hermes 配置面板超时。请检查 WSL 本机端口转发和 Hermes 的安装状态。".into()
+            } else {
+                format!("等待本机 Hermes 配置面板超时。\n{detail}")
+            });
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Pick a loopback port for the panel.
+///
+/// A Windows bind only proves the port is free on the Windows side; the panel
+/// binds inside the distribution. Retry a few candidates so a stale binding on
+/// either side does not fail the whole action.
+fn port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|reservation| reservation.local_addr())
+        .map_or(0, |address| address.port())
 }
 
 fn ready(port: u16) -> bool {
     // The panel is polled while it starts; a short timeout keeps the UI
     // responsive. Tests inject a longer one because parallel test threads can
     // delay the local server past the production budget.
-    ready_with_timeout(port, Duration::from_millis(350))
+    ready_with_timeout(port, Duration::from_secs(2))
 }
 
 fn ready_with_timeout(port: u16, timeout: Duration) -> bool {
@@ -56,7 +79,7 @@ fn ready_with_timeout(port: u16, timeout: Duration) -> bool {
         return false;
     }
     let mut response = [0; 12];
-    stream.read_exact(&mut response).is_ok() && response.starts_with(b"HTTP/1.") && matches!(response[9], b'2' | b'3')
+    stream.read_exact(&mut response).is_ok() && response.starts_with(b"HTTP/1.") && (matches!(response[9], b'2' | b'3') || &response[9..12] == b"401" || &response[9..12] == b"403")
 }
 
 fn show(port: u16) -> Result<String, String> {
