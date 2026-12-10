@@ -130,6 +130,40 @@ fn looks_utf16(bytes: &[u8]) -> bool {
     bytes.as_chunks::<2>().0.iter().take(64).filter(|pair| pair[1] == 0).count() >= 2
 }
 
+fn stream_encoding(bytes: &[u8], eof: bool) -> Option<bool> {
+    if bytes.starts_with(&[0xff, 0xfe]) || looks_utf16(bytes) {
+        return Some(true);
+    }
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return Some(false);
+    }
+    // A wide newline disambiguates a BOM-less stream that starts in CJK.
+    if bytes.as_chunks::<2>().0.iter().any(|pair| matches!(pair, [b'\r' | b'\n', 0])) {
+        return Some(true);
+    }
+    let text = std::str::from_utf8(bytes);
+    if eof || bytes.len() >= 64 {
+        return Some(text.is_err_and(|error| error.error_len().is_some()));
+    }
+    // Wait for one more byte when CR/LF could be half of a wide code unit.
+    (text.is_ok() && bytes.iter().take(bytes.len().saturating_sub(1))
+        .any(|byte| matches!(byte, b'\r' | b'\n'))).then_some(false)
+}
+
+fn trim_stream_tail(bytes: &mut Vec<u8>, utf16: bool) {
+    let excess = bytes.len().saturating_sub(128 * 1024);
+    if excess == 0 { return; }
+    let mut start = excess;
+    if utf16 {
+        start = (start + 1) & !1;
+    } else {
+        while bytes.get(start).is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000) {
+            start += 1;
+        }
+    }
+    bytes.drain(..start);
+}
+
 fn stream_fragments(pending: &mut Vec<u8>, utf16: bool, final_chunk: bool) -> Vec<String> {
     let mut result = Vec::new();
     let step = if utf16 { 2 } else { 1 };
@@ -211,17 +245,18 @@ fn run_wsl_streaming_inner(
         while let Ok(size) = std::io::Read::read(&mut reader, &mut buffer) {
             if size == 0 { break; }
             fragment.extend_from_slice(&buffer[..size]);
-            if encoding.is_none() && fragment.len() >= 4 {
-                encoding = Some(fragment.starts_with(&[255, 254]) || looks_utf16(&fragment));
+            if encoding.is_none() {
+                encoding = stream_encoding(&fragment, false);
             }
             if let Some(utf16) = encoding {
                 for line in stream_fragments(&mut fragment, utf16, false) { let _ = line_sender.send(line); }
-                if fragment.len() > 131_072 { let remove = (fragment.len() - 131_072) & !1; fragment.drain(..remove); }
+                trim_stream_tail(&mut fragment, utf16);
             }
             all.extend_from_slice(&buffer[..size]);
-            if all.len() > 131_072 { let remove = (all.len() - 131_072) & !1; all.drain(..remove); }
+            if let Some(utf16) = encoding { trim_stream_tail(&mut all, utf16); }
         }
-        for line in stream_fragments(&mut fragment, encoding.unwrap_or(false), true) { let _ = line_sender.send(line); }
+        let utf16 = encoding.or_else(|| stream_encoding(&fragment, true)).unwrap_or(false);
+        for line in stream_fragments(&mut fragment, utf16, true) { let _ = line_sender.send(line); }
         all
     });
     let stderr = thread::spawn(move || {
@@ -325,13 +360,12 @@ fn find_percent(line: &str) -> Option<u8> {
             index += 1;
             continue;
         }
-        // Walk back over the digits that precede the '%'.
         let end = index;
         let mut start = end;
-        while start > 0 && bytes[start - 1].is_ascii_digit() { start -= 1; }
-        if start < end {
-            if let Ok(value) = line[start..end].parse::<u8>() {
-                return Some(value.min(100));
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') { start -= 1; }
+        if start < end && bytes[end - 1].is_ascii_digit() {
+            if let Ok(value) = line[start..end].parse::<f64>() {
+                return Some(value.clamp(0.0, 100.0) as u8);
             }
         }
         index += 1;
@@ -469,10 +503,10 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
     struct Key(HKEY);
     impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
     fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-    fn open(parent: HKEY, name: &str) -> Result<Key, String> {
+    fn open(parent: HKEY, name: &str) -> Result<Key, u32> {
         let mut key = null_mut();
         let code = unsafe { RegOpenKeyExW(parent, wide(name).as_ptr(), 0, KEY_READ, &mut key) };
-        if code != 0 { return Err(format!("读取 WSL 注册表失败（{code}）。")); }
+        if code != 0 { return Err(code); }
         Ok(Key(key))
     }
     fn value(key: &Key, name: &str) -> Option<(u32, Vec<u8>)> {
@@ -491,7 +525,11 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
         let units: Vec<u16> = utf16_units(&bytes).into_iter().take_while(|&c| c != 0).collect();
         String::from_utf16(&units).ok()
     }
-    let root = open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss")?;
+    let root = match open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
+        Ok(key) => key,
+        Err(2 | 3) => return Ok(Vec::new()),
+        Err(code) => return Err(format!("读取 WSL 注册表失败（{code}）。")),
+    };
     let default = string(&root, "DefaultDistribution");
     let mut rows = Vec::new();
     for index in 0.. {
@@ -501,7 +539,7 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
         if code == 259 { break; }
         if code != 0 { return Err(format!("枚举 WSL 注册表失败（{code}）。")); }
         let id = String::from_utf16(&name[..len as usize]).map_err(|_| "注册表键名编码无效。")?;
-        let key = open(root.0, &id)?;
+        let Ok(key) = open(root.0, &id) else { continue };
         let Some(name) = string(&key, "DistributionName") else { continue };
         let version = value(&key, "Version").and_then(|(kind, bytes)| {
             if kind != REG_DWORD || bytes.len() != 4 { return None; }
@@ -618,6 +656,13 @@ pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
 ///
 /// Prefers `/etc/wsl.conf`, which is what WSL actually consults at launch.
 pub fn default_user(name: &str) -> Result<Option<String>, String> {
+    if let Some(user) = configured_user(name)? { return Ok(Some(user)); }
+    // Let WSL resolve its own effective default UID when the guest has no override.
+    let user = run_wsl(&["--distribution", name, "--exec", "id", "-un"])?;
+    Ok((!user.trim().is_empty()).then(|| user.trim().to_owned()))
+}
+
+fn configured_user(name: &str) -> Result<Option<String>, String> {
     if !valid_instance_name(name) { return Err("发行版名称无效。".into()); }
     let raw = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
         "if [ -r /etc/wsl.conf ]; then cat /etc/wsl.conf; fi"])?;
@@ -646,15 +691,15 @@ fi
 cp "$conf" "$conf.wsl-desktop.bak"
 awk -v u="$user" '
 BEGIN { inuser = 0; done = 0 }
-tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
+tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*([#;].*)?$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
 /^[[:space:]]*\[/ { inuser = 0 }
-inuser && /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }
+inuser && tolower($0) ~ /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }
 { print }
 END { if (!done) { print ""; print "[user]"; print "default=" u } }
 ' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf""#
         .replace("__USER__", user);
     run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c", &script])?;
-    match default_user(name)? {
+    match configured_user(name)? {
         Some(found) if found == user => Ok(()),
         Some(found) => Err(format!("写入后读回的用户是「{found}」，与预期不一致。")),
         None => Err("写入后未能从 /etc/wsl.conf 读到默认用户。".into()),
@@ -879,6 +924,14 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_encoding_after_a_bomless_chinese_prefix() {
+        let bytes: Vec<u8> = "正在下载\r\n完成".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(stream_encoding(&bytes[..4], false), None);
+        assert_eq!(stream_encoding(&bytes, false), Some(true));
+        assert_eq!(stream_encoding("正在下载\r完成".as_bytes(), false), Some(false));
+    }
+
+    #[test]
     fn reads_default_user_from_real_wsl_conf() {
         // Shape taken from an actual Ubuntu wsl.conf on this machine.
         let sample = "[boot]\nsystemd=true\n\n[user]\ndefault=laivikto\n";
@@ -896,6 +949,7 @@ mod tests {
         // Shapes produced by `wsl --install` on this machine's WSL 2.7.
         let sample = parse_install_progress("Downloading: 42%");
         assert_eq!(sample.percent, Some(42));
+        assert_eq!(parse_install_progress("Downloading: 42.5%").percent, Some(42));
         assert_eq!(sample.bytes, None);
 
         // A decorated progress bar still yields the percentage.

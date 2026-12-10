@@ -49,6 +49,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let ui = Dashboard::new()?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (data, temporary_data) = writable_data_dir();
     if temporary_data {
         ui.set_temporary_data_path(data.to_string_lossy().as_ref().into());
@@ -196,6 +197,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 apply_refresh_result(&window, &rows, result, action_error, fallback);
+                window.invoke_queue_wakeup();
             });
         });
     });
@@ -453,7 +455,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let task = TaskReporter { cancelled: &cancelled, report: &report, scratch: &scratch };
             let result = match problem {
                 Some(error) => Err(error),
-                None => run_management(kind, name.as_str(), first.as_str(), second.as_str(), third.as_str(), &task),
+                None => run_management(kind, name.as_str(), first.as_str(), second.as_str(), third.as_str(), &task, &folder),
             };
             if let Some(mut record) = record.into_inner() {
                 let message = match &result { Ok(value) | Err(value) => value };
@@ -464,6 +466,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 update_task_view(&folder, reply.clone());
             }
             let refresh_after_install = is_install && result.is_ok();
+            let succeeded = result.is_ok() && journal_error.borrow().is_none();
             let journal_error = journal_error.into_inner();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
@@ -476,7 +479,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Err(error) => i18n::t("manage.failed", &[("error", &i18n::notice(&error))]),
                 };
                 if let Some(id) = dispatch_id {
-                    window.invoke_queue_dispatched(id.into(), dispatched);
+                    window.invoke_queue_dispatched(id.into(), dispatched, succeeded);
                 }
                 if is_install {
                     window.set_catalog_message(message.clone().into());
@@ -487,6 +490,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Some(error) => format!("{message}\n{error}"),
                     None => message,
                 }.into());
+                if !window.get_busy() { window.invoke_queue_wakeup(); }
             });
         });
     });
@@ -497,7 +501,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let submit = Rc::new(move |request: ManagementRequest| {
         let Some(window) = submit_ui.upgrade() else { return };
         if request.description().is_none() {
-            if !window.get_busy() { start_now(request, None); }
+            if window.get_busy() {
+                window.set_management_message(i18n::notice("已有任务正在运行，请完成后重试。").into());
+            } else {
+                start_now(request, None);
+            }
             return;
         }
         let mut state = submit_pending.borrow_mut();
@@ -562,8 +570,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let completion_state = Rc::clone(&pending);
     let completion_ui = ui.as_weak();
     let completion_run = Rc::clone(&run);
-    let completion_next = Rc::clone(&next_queue);
-    ui.on_queue_dispatched(move |id, recorded| {
+    ui.on_queue_dispatched(move |id, recorded, succeeded| {
         let Some(window) = completion_ui.upgrade() else { return };
         completing.borrow_mut().take();
         window.set_queue_running(false);
@@ -571,7 +578,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let Ok(queue) = state.as_mut() else { return };
         if recorded {
             match queue.remove_id(id.as_str()) {
-                Ok(()) => window.set_queue_notice("".into()),
+                Ok(()) if succeeded => window.set_queue_notice("".into()),
+                Ok(()) => {
+                    queue.paused = true;
+                    window.set_queue_notice(i18n::t("queue.job_failed", &[]).into());
+                }
                 Err(error) => {
                     queue.paused = true;
                     window.set_queue_notice(i18n::notice(&error).into());
@@ -586,9 +597,6 @@ fn main() -> Result<(), slint::PlatformError> {
         // A finished job may have registered or unregistered an instance, so
         // refresh now rather than waiting for the next timed tick.
         if recorded { completion_run(None, true); }
-        // Advance the queue here instead of relying on a repeating timer. A
-        // failed entry pauses the queue, so this call is a no-op in that case.
-        if let Some(next) = completion_next.borrow().as_ref() { next(); }
     });
     let resume_state = Rc::clone(&pending);
     let resume_data = data.clone();
@@ -653,6 +661,8 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     // Run once at startup so a restored queue resumes without a timer.
     *next_queue.borrow_mut() = Some(Rc::clone(&schedule_queue));
+    let queue_wakeup = Rc::clone(&schedule_queue);
+    ui.on_queue_wakeup(move || queue_wakeup());
     schedule_queue();
     let refresh_ui = ui.as_weak();
     ui.on_return_to_instances(move || {
@@ -682,6 +692,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Err(error) => window.set_catalog_message(i18n::t("catalog.failed", &[("error", &i18n::notice(&error))]).into()),
                 }
+                window.invoke_queue_wakeup();
             });
         });
     });
@@ -871,7 +882,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_proxy_busy(false);
-                window.set_proxy_notice(result.unwrap_or_else(|error| error).into());
+                window.set_proxy_notice(i18n::notice(&result.unwrap_or_else(|error| error)).into());
             });
         });
     });
@@ -930,6 +941,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_message(i18n::t("probe.failed", &[("error", &i18n::notice(&error))]).into());
                     }
                 }
+                window.invoke_queue_wakeup();
             });
         });
     });
@@ -948,7 +960,10 @@ fn main() -> Result<(), slint::PlatformError> {
     where F: FnOnce() -> Result<String, String> + Send + 'static,
           T: FnOnce(&Dashboard) + Send + 'static {
         let Some(window) = ui.as_weak().upgrade() else { return };
-        if window.get_busy() { return; }
+        if window.get_busy() {
+            window.set_advanced_notice(i18n::notice("已有任务正在运行，请完成后重试。").into());
+            return;
+        }
         window.set_busy(true);
         window.set_advanced_notice(i18n::t("manage.working", &[]).into());
         let reply = ui.as_weak();
@@ -963,6 +978,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     after(&window);
                     window.invoke_refresh();
                 }
+                window.invoke_queue_wakeup();
             });
         });
     }
@@ -990,8 +1006,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             Ok(match user {
-                Some(user) => format!("「{target}」的默认登录用户：{user}"),
-                None => format!("「{target}」未在 /etc/wsl.conf 中设置默认用户，当前使用镜像自带账号。"),
+                Some(user) => i18n::t("user.current", &[("target", &target), ("user", &user)]),
+                None => i18n::t("user.unknown", &[("target", &target)]),
             })
         });
     });
@@ -1002,7 +1018,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let user = user.to_string();
         run_advanced(&window, move || {
             wsl_core::set_default_user(&target, &user)?;
-            Ok(format!("「{target}」的默认登录用户已设为 {}。重启该发行版后生效。", user.trim()))
+            Ok(i18n::t("user.saved", &[("target", &target), ("user", user.trim())]))
         });
     });
     let unregister_ui = ui.as_weak();
@@ -1145,8 +1161,8 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
         }
         2 | 3 => {
             let parent = dialog.set_title(i18n::t("dialog.pick_parent", &[])).pick_folder()?;
-            let default = if kind == 2 { "WSL-移入" } else { "WSL-新实例" };
-            let leaf = current.file_name().and_then(|part| part.to_str()).unwrap_or(default);
+            let default = i18n::t(if kind == 2 { "dialog.name_move" } else { "dialog.name_new" }, &[]);
+            let leaf = current.file_name().and_then(|part| part.to_str()).unwrap_or(&default);
             let mut candidate = parent.join(leaf);
             if candidate.exists() {
                 candidate = (2..=1000).map(|number| parent.join(format!("{leaf}-{number}")))
@@ -1161,9 +1177,10 @@ fn pick_path(kind: i32, current: &Path) -> Option<String> {
         5 => {
             // Suggest a not-yet-existing child under the chosen folder.
             let parent = dialog.set_title(i18n::t("dialog.pick_install_parent", &[])).pick_folder()?;
-            let mut candidate = parent.join("WSL-新发行版");
+            let default = i18n::t("dialog.name_install", &[]);
+            let mut candidate = parent.join(&default);
             if candidate.exists() {
-                candidate = (2..=1000).map(|number| parent.join(format!("WSL-新发行版-{number}")))
+                candidate = (2..=1000).map(|number| parent.join(format!("{default}-{number}")))
                     .find(|path| !path.exists())?;
             }
             candidate
@@ -1274,8 +1291,12 @@ fn update_task_view(folder: &Path, reply: slint::Weak<Dashboard>) {
     });
 }
 
-fn run_management(kind: i32, name: &str, first: &str, second: &str, third: &str, task: &TaskReporter<'_>) -> Result<String, String> {
-    if kind == 14 { return wsl_core::hermes::install(task); }
+fn run_management(kind: i32, name: &str, first: &str, second: &str, third: &str, task: &TaskReporter<'_>, data: &Path) -> Result<String, String> {
+    if kind == 14 {
+        let profile = proxy::Profile::load(data)?;
+        let address = profile.hermes_proxy()?;
+        return wsl_core::hermes::install(task, address.as_deref().map(|address| (address, profile.bypass.as_str())));
+    }
     if kind == 13 {
         if wsl_core::distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name)) {
             return Err(format!("「{name}」已注册，可在「我的发行版」打开。"));
@@ -1386,6 +1407,12 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 fn show_rows(ui: &Dashboard, all: &[Distribution]) {
+    let names: Vec<slint::SharedString> = all.iter().map(|row| row.name.as_str().into()).collect();
+    let selected = ui.get_management_name();
+    let index = names.iter().position(|name| *name == selected).or_else(|| (!names.is_empty()).then_some(0));
+    ui.set_management_names(slint::ModelRc::new(VecModel::from(names.clone())));
+    ui.set_management_index(index.map_or(-1, |index| index as i32));
+    ui.set_management_name(index.map(|index| names[index].clone()).unwrap_or_default());
     let query = ui.get_query().trim().to_lowercase();
     let systems = ui.get_distro_systems();
     let lookup = |name: &str| -> Option<(String, String)> {
@@ -1417,7 +1444,11 @@ fn show_rows(ui: &Dashboard, all: &[Distribution]) {
             os_id: icon_id.clone().into(),
             os_pretty: pretty.into(),
             os_known: !os_id.is_empty(),
-            storage_path: item.base_path.as_deref().unwrap_or_default().into(),
+            storage_path: item.base_path.as_deref().map_or_else(String::new, |path| {
+                if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { return format!(r"\\{unc}"); }
+                path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+                    .unwrap_or(path).to_owned()
+            }).into(),
             disk_size: item.vhdx_bytes.map(human_bytes).unwrap_or_default().into(),
         }
     }).collect();
@@ -1485,25 +1516,16 @@ fn writable_data_dir() -> (PathBuf, bool) {
 /// Returns `None` when the value is missing or unreadable.
 #[cfg(windows)]
 fn windows_prefers_dark() -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let output = std::process::Command::new(PathBuf::from(root).join("System32/reg.exe"))
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            "/v", "AppsUseLightTheme",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    if !output.status.success() { return None; }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let value = text.lines().find_map(|line| {
-        let field = line.trim().strip_prefix("AppsUseLightTheme")?;
-        Some(field.split_once("REG_DWORD")?.1.trim())
-    })?;
-    let digits = value.strip_prefix("0x")?;
-    Some(u8::from_str_radix(digits, 16).ok()? == 0)
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
+    let mut value = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD,
+            std::ptr::null_mut(), std::ptr::from_mut(&mut value).cast(), &mut bytes)
+    };
+    (code == 0 && bytes == size_of::<u32>() as u32).then_some(value == 0)
 }
 
 #[cfg(not(windows))]
@@ -1632,10 +1654,9 @@ fn window_is_minimised() -> bool {
     #[link(name = "user32")]
     extern "system" {
         fn IsIconic(hwnd: *mut core::ffi::c_void) -> i32;
-        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
     }
     let Some(own) = find_own_window() else { return false };
-    unsafe { IsIconic(own) != 0 || IsWindowVisible(own) == 0 }
+    unsafe { IsIconic(own) != 0 }
 }
 
 #[cfg(not(windows))]

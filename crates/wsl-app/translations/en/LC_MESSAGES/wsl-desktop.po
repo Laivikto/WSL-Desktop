@@ -608,3 +608,11 @@ msgstr "The program folder is read-only. Settings and logs use a temporary folde
 
 msgid "将旧日志复制到新目录（保留原件）"
 msgstr "Copy old logs to the new folder (keep originals)"
+msgid "快速"
+msgstr "Fast"
+
+msgid "标准"
+msgstr "Standard"
+
+msgid "最高"
+msgstr "Maximum"

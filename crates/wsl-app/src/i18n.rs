@@ -69,6 +69,9 @@ pub fn task_title(title: &str) -> String {
 }
 
 const MESSAGES: &[(&str, &str, &str)] = &[
+    ("已有任务正在运行，请完成后重试。", "A task is running. Try again when it finishes.", "タスクの完了後に再試行してください。"),
+    ("无法连接，请检查主机和端口。", "Could not connect. Check the host and port.", "接続できません。ホストとポートを確認してください。"),
+    ("连接超时。", "The connection timed out.", "接続がタイムアウトしました。"),
     ("无法确认源发行版的 WSL 版本。", "Could not determine the source distribution's WSL version.", "移行元のディストリビューションの WSL バージョンを確認できませんでした。"),
     ("请输入完整的绝对路径。", "Enter an absolute path.", "絶対パスを入力してください。"),
     ("请输入有效的新发行版名称，WSL 版本只接受 1 或 2。", "Enter a valid new distribution name and select WSL 1 or 2.", "有効な新しいディストリビューション名を入力し、WSL 1 または 2 を選択してください。"),
@@ -212,6 +215,9 @@ const MESSAGES: &[(&str, &str, &str)] = &[
 ];
 
 const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
+    ("连接成功 · ", "Connected · ", "接続成功 · "),
+    ("目标已响应，但不支持 HEAD 探测 · ", "The server responded but does not support HEAD · ", "サーバーは応答しましたが、HEAD に対応していません · "),
+    ("Hermes 安装未完成。安装日志位于该实例当前用户的 ~/.hermes/logs/install.log。", "Hermes installation did not finish. Check ~/.hermes/logs/install.log in the distribution.", "Hermes のインストールが完了しませんでした。ディストリビューションの ~/.hermes/logs/install.log を確認してください。"),
     ("移动已完成。当前注册目录：", "Move complete. Current registration directory: ", "移動が完了しました。現在の登録ディレクトリ："),
     ("归档读写失败：", "Archive read or write failed: ", "アーカイブの読み書きに失敗しました："),
     ("无法启动 WSL 流式导出：", "Could not start streaming the WSL export: ", "WSL エクスポートのストリーミングを開始できません："),
@@ -292,6 +298,12 @@ fn render_notice(language: u8, message: &str) -> String {
 /// Look up the three renderings of one message.
 fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match id {
+        "dialog.name_move" => ("WSL-移入", "WSL-Moved", "WSL-移動先"),
+        "dialog.name_new" => ("WSL-新实例", "WSL-New", "WSL-新規"),
+        "dialog.name_install" => ("WSL-新发行版", "WSL-New-Distro", "WSL-新規ディストリビューション"),
+        "user.current" => ("「{target}」的默认登录用户：{user}", "Default user for {target}: {user}", "{target} の既定ユーザー: {user}"),
+        "user.unknown" => ("未能读取「{target}」的默认登录用户。", "Could not read the default user for {target}.", "{target} の既定ユーザーを取得できませんでした。"),
+        "user.saved" => ("「{target}」的默认登录用户已设为 {user}。重启该发行版后生效。", "The default user for {target} is now {user}. Restart the distribution to apply the change.", "{target} の既定ユーザーを {user} に設定しました。再起動後に適用されます。"),
         "manage.failed" => ("操作未完成：{error}", "Operation could not be completed: {error}", "操作を完了できませんでした：{error}"),
         "task.processed" => ("{stage} · 已处理 {amount}{speed}", "{stage} · {amount} processed{speed}", "{stage} · {amount} 処理済み{speed}"),
         "queue.added" => ("已加入队列 · {count} 项", "Added to the queue · {count} tasks", "キューに追加しました · {count} 件"),
@@ -379,6 +391,11 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "无法加载在线目录。\n{error}",
             "Could not load the online catalog.\n{error}",
             "オンラインカタログを読み込めません。\n{error}",
+        ),
+        "queue.job_failed" => (
+            "任务执行失败，队列已暂停。",
+            "The task failed. The queue is paused.",
+            "タスクに失敗したため、キューを一時停止しました。",
         ),
         "queue.cannot_start" => (
             "无法开始这项任务，队列已暂停。详情请查看上方任务结果。",

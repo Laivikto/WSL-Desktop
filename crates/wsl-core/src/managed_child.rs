@@ -11,7 +11,7 @@ pub struct ManagedChild {
 }
 
 impl ManagedChild {
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
         #[cfg(windows)]
         let job = windows::create_job().ok();
         let child = command.spawn()?;
@@ -24,8 +24,9 @@ impl ManagedChild {
         })
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> { self.child.stdout.take() }
-    pub(crate) fn take_stderr(&mut self) -> Option<ChildStderr> { self.child.stderr.take() }
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> { self.child.stdout.take() }
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> { self.child.stderr.take() }
+    pub fn take_stdin(&mut self) -> Option<std::process::ChildStdin> { self.child.stdin.take() }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
@@ -37,7 +38,7 @@ impl ManagedChild {
         Ok(status)
     }
 
-    pub(crate) fn stop(&mut self) {
+    pub fn stop(&mut self) {
         #[cfg(windows)]
         drop(self.job.take());
         if !matches!(self.child.try_wait(), Ok(Some(_))) {

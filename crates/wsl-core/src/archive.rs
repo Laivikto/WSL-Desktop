@@ -1,7 +1,11 @@
-use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
+use flate2::{write::GzEncoder, Compression};
+#[cfg(test)]
+use flate2::read::MultiGzDecoder;
+#[cfg(test)]
+use std::io::BufWriter;
 use std::{
     fs::File,
-    io::{BufWriter, Read, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -24,7 +28,7 @@ pub struct TaskReporter<'a> {
 }
 
 pub(super) struct Scratch {
-    directory: Option<tempfile::TempDir>,
+    _directory: tempfile::TempDir,
     path: PathBuf,
 }
 
@@ -34,7 +38,7 @@ impl Scratch {
         let path = directory.path().join(name);
         File::create_new(&path).map_err(archive_error)?;
         (task.scratch)(&path, false)?;
-        Ok(Self { directory: Some(directory), path })
+        Ok(Self { _directory: directory, path })
     }
 
     pub fn path(&self) -> &Path { &self.path }
@@ -43,11 +47,6 @@ impl Scratch {
         (task.scratch)(&self.path, true)
     }
 
-    pub fn retain(&mut self) {
-        if let Some(directory) = self.directory.take() {
-            let _ = directory.keep();
-        }
-    }
 }
 
 impl TaskReporter<'_> {
@@ -195,7 +194,8 @@ fn export_tar_stream(
     })
 }
 
-pub(super) fn decompress(input: &Path, output: &Path, task: &TaskReporter<'_>) -> Result<(), String> {
+#[cfg(test)]
+fn decompress(input: &Path, output: &Path, task: &TaskReporter<'_>) -> Result<(), String> {
     let mut reader = MultiGzDecoder::new(File::open(input).map_err(archive_error)?);
     let mut writer = BufWriter::new(File::create(output).map_err(archive_error)?);
     transfer(&mut reader, &mut writer, "正在解压备份", None, task)?;

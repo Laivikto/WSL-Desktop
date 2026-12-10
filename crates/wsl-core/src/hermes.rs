@@ -20,8 +20,8 @@ export PATH
 if command -v hermes >/dev/null 2>&1; then
     exec hermes --version
 fi
-if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1 || ! command -v flock >/dev/null 2>&1; then
-    printf '%s\n' 'The guest requires curl, bash and flock.' >&2
+if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1 || ! command -v flock >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+    printf '%s\n' 'The guest requires curl, bash, flock and sha256sum.' >&2
     exit 1
 fi
 exec 9>"$HOME/.wsl-desktop-hermes-install.lock"
@@ -36,24 +36,25 @@ script=$(mktemp)
 trap 'rm -f -- "$script"' EXIT
 # Honour the proxy the user configured for this app; without this the download
 # ignores a working corporate proxy and fails with a bare curl error.
-proxy=${HTTPS_PROXY:-${https_proxy:-}}
-if [ -n "$proxy" ]; then
-    set -- --proxy "$proxy"
-else
-    set --
+if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
+    export https_proxy="$WSLD_HERMES_PROXY" HTTPS_PROXY="$WSLD_HERMES_PROXY"
+    export http_proxy="$WSLD_HERMES_PROXY" HTTP_PROXY="$WSLD_HERMES_PROXY"
+    export no_proxy="${WSLD_HERMES_BYPASS:-}" NO_PROXY="${WSLD_HERMES_BYPASS:-}"
+    unset WSLD_HERMES_PROXY WSLD_HERMES_BYPASS
 fi
-curl --disable "$@" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --connect-timeout 15 --max-time 120 --output "$script" https://hermes-agent.nousresearch.com/install.sh
-# The upstream installer is fetched over TLS but not signed, so at least refuse
-# a response that is not a shell script and record its digest for auditing.
-if ! head -c 4096 "$script" | grep -q '^#!.*sh' 2>/dev/null; then
-    printf '%s\n' 'The downloaded installer is not a shell script; refusing to run it.' >&2
+# Hermes v1.0.0, immutable upstream revision and SHA-256 of scripts/install.sh.
+revision=2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+curl --disable --fail --silent --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 120 --output "$script" \
+    "https://raw.githubusercontent.com/NousResearch/hermes-agent/$revision/scripts/install.sh" || {
+    printf '%s\n' 'Could not download the pinned Hermes installer.' >&2
+    exit 1
+}
+if ! printf '%s  %s\n' 834210f073bf44b46d7831cb909287a5582de9dcad322c76e8fd7a70339faa39 "$script" | sha256sum --check --status; then
+    printf '%s\n' 'The Hermes installer did not match the pinned SHA-256.' >&2
     exit 1
 fi
-if command -v sha256sum >/dev/null 2>&1; then
-    printf 'installer sha256: %s\n' "$(sha256sum "$script" | cut -d' ' -f1)"
-fi
-bash "$script" --non-interactive --skip-browser --skip-computer-use
+bash "$script" --commit "$revision" --non-interactive --skip-browser --skip-computer-use --no-gateway-service
 "#;
 
 fn target() -> Result<String, String> {
@@ -88,7 +89,7 @@ fn parse_version(output: &str) -> Result<Option<String>, String> {
 
 pub fn status() -> Result<Option<String>, String> { version(&target()?) }
 
-pub fn install(task: &TaskReporter<'_>) -> Result<String, String> {
+pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<String, String> {
     let name = target()?;
     if let Some(version) = version(&name)? {
         return Ok(format!("Hermes 已安装 · {version}"));
@@ -98,7 +99,14 @@ pub fn install(task: &TaskReporter<'_>) -> Result<String, String> {
     // The install can legitimately take many minutes, so let the caller cancel
     // it instead of blocking for the full timeout with no way out.
     let timeout = Duration::from_secs(1800);
-    let mut child = ManagedChild::spawn(&mut background_wsl(&install)).map_err(|error| format!("无法启动 Hermes 安装：{error}"))?;
+    let mut command = background_wsl(&install);
+    if let Some((address, bypass)) = proxy {
+        let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
+        if !wslenv.is_empty() { wslenv.push(':'); }
+        wslenv.push_str("WSLD_HERMES_PROXY/u:WSLD_HERMES_BYPASS/u");
+        command.env("WSLENV", wslenv).env("WSLD_HERMES_PROXY", address).env("WSLD_HERMES_BYPASS", bypass);
+    }
+    let mut child = ManagedChild::spawn(&mut command).map_err(|error| format!("无法启动 Hermes 安装：{error}"))?;
     let stdout = child.take_stdout().ok_or("无法读取 Hermes 安装输出。")?;
     let stderr = child.take_stderr().ok_or("无法读取 Hermes 安装错误输出。")?;
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -140,7 +148,12 @@ pub fn install(task: &TaskReporter<'_>) -> Result<String, String> {
     };
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
-    let detail = tail.lock().map(|kept| String::from_utf8_lossy(&kept).trim().to_owned()).unwrap_or_default();
+    let detail = if proxy.is_some() {
+        // Installer and dependency output can include authenticated proxy URLs.
+        String::new()
+    } else {
+        tail.lock().map(|kept| String::from_utf8_lossy(&kept).trim().to_owned()).unwrap_or_default()
+    };
     if !status.success() {
         return Err(format!("Hermes 安装未完成。安装日志位于该实例当前用户的 ~/.hermes/logs/install.log。\n{detail}"));
     }
@@ -150,7 +163,7 @@ pub fn install(task: &TaskReporter<'_>) -> Result<String, String> {
 
 pub fn terminal() -> Result<(), String> { act(&target()?, Action::OpenTerminal) }
 
-pub fn dashboard(port: u16) -> Result<crate::ManagedChild, String> {
+pub fn dashboard(port: u16) -> Result<(crate::ManagedChild, std::sync::mpsc::Receiver<String>), String> {
     let name = target()?;
     if version(&name)?.is_none() {
         return Err("请先安装 Hermes，再打开配置面板。".into());
@@ -162,12 +175,16 @@ pub fn dashboard(port: u16) -> Result<crate::ManagedChild, String> {
     // Keep stderr: the panel is a background service, and a silent null here
     // made every startup failure impossible to diagnose.
     command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-    crate::ManagedChild::spawn(&mut command).map_err(|error| format!("不能启动 Hermes 配置面板：{error}"))
+    let mut child = crate::ManagedChild::spawn(&mut command)
+        .map_err(|error| format!("不能启动 Hermes 配置面板：{error}"))?;
+    let pipe = child.take_stderr().ok_or("无法读取 Hermes 配置面板输出。")?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = send.send(dashboard_error(pipe)); });
+    Ok((child, receive))
 }
 
 /// Read whatever the panel wrote to stderr so a failure carries a reason.
-pub fn dashboard_error(child: &mut crate::ManagedChild) -> String {
-    let Some(mut pipe) = child.take_stderr() else { return String::new() };
+fn dashboard_error(mut pipe: impl Read) -> String {
     let mut kept = Vec::new();
     let mut buffer = [0; 4096];
     while let Ok(size) = pipe.read(&mut buffer) {

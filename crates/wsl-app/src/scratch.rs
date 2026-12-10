@@ -36,7 +36,9 @@ pub fn recover(record: &Value) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error_text(error)),
     }
-    if fs::read_dir(parent).map_err(error_text)?.next().is_none() {
+    let owned_stage = parent.file_name().and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("wsl-desktop-stage-"));
+    if owned_stage && fs::read_dir(parent).map_err(error_text)?.next().is_none() {
         windows::remove(&directory).map_err(error_text)?;
         removed = true;
     }
@@ -63,6 +65,18 @@ fn is_managed_leaf(leaf: &str) -> bool {
 }
 
 fn error_text(error: impl std::fmt::Display) -> String { format!("无法安全回收临时归档：{error}") }
+
+#[cfg(all(test, windows))]
+#[test]
+fn recovers_legacy_clone_file_without_removing_its_parent() {
+    let parent = tempfile::tempdir().unwrap();
+    let disk = parent.path().join("wsl-clone-test.vhdx.part");
+    fs::write(&disk, b"partial clone").unwrap();
+    let record = capture(&disk).unwrap();
+    assert!(recover(&record).unwrap());
+    assert!(!disk.exists());
+    assert!(parent.path().is_dir());
+}
 
 #[cfg(windows)]
 mod windows {

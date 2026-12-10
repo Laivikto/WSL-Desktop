@@ -22,6 +22,15 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn hermes_proxy(&self) -> Result<Option<String>, String> {
+        if self.mode != 2 { return Ok(None); }
+        let mut address = Url::parse(&self.address).map_err(|_| "Hermes 代理地址无效。")?;
+        if !self.username.is_empty() {
+            address.set_username(&self.username).map_err(|_| "Hermes 代理无法设置用户名。")?;
+            address.set_password(Some(&self.password)).map_err(|_| "Hermes 代理无法设置密码。")?;
+        }
+        Ok(Some(address.into()))
+    }
     pub fn from_inputs(mode: i32, address: &str, username: &str, password: &str, bypass: &str, test_url: &str) -> Result<Self, String> {
         let test_url = parse_test_url(test_url)?;
         let mut profile = Self {
@@ -126,8 +135,8 @@ impl Profile {
             (command, "直连")
         };
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| format!("无法启动 Windows 连接测试：{error}"))?;
-        let wrote_config = child.stdin.take().map(|mut input| {
+        let mut child = wsl_core::ManagedChild::spawn(&mut command).map_err(|error| format!("无法启动 Windows 连接测试：{error}"))?;
+        let wrote_config = child.take_stdin().map(|mut input| {
             let credential = format!("{}:{}", self.username, self.password).replace('\\', "\\\\").replace('"', "\\\"");
             writeln!(input, "proxy-user = \"{credential}\"")
         });
@@ -142,7 +151,8 @@ impl Profile {
             (2, None) => "自定义代理设置",
             _ => route,
         };
-        Ok(format!("连接成功 · {route} · HTTP {status} · 耗时 {:.1} 秒", started.elapsed().as_secs_f64()))
+        let outcome = if status == 405 { "目标已响应，但不支持 HEAD 探测" } else { "连接成功" };
+        Ok(format!("{outcome} · {route} · HTTP {status} · 耗时 {:.1} 秒", started.elapsed().as_secs_f64()))
     }
 }
 
@@ -188,22 +198,32 @@ fn system_root() -> PathBuf {
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Collect a child's output, killing it once `limit` elapses.
-fn wait_bounded(child: &mut std::process::Child, limit: std::time::Duration) -> Result<Output, String> {
+fn wait_bounded(child: &mut wsl_core::ManagedChild, limit: std::time::Duration) -> Result<Output, String> {
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            let _ = pipe.by_ref().take(128 * 1024).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            let _ = send.send(kept);
+        });
+        receive
+    }
+    let stdout = drain(child.take_stdout().ok_or("无法读取连接测试输出。")?);
+    let stderr = drain(child.take_stderr().ok_or("无法读取连接测试错误输出。")?);
     let started = Instant::now();
     loop {
-        if child.try_wait().map_err(|error| format!("无法读取连接测试结果：{error}"))?.is_some() {
-            // The pipes are still open, so drain them instead of taking the
-            // child by value (`wait_with_output` would move it out).
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            if let Some(mut pipe) = child.stdout.take() { let _ = pipe.read_to_end(&mut stdout); }
-            if let Some(mut pipe) = child.stderr.take() { let _ = pipe.read_to_end(&mut stderr); }
-            let status = child.wait().map_err(|error| format!("无法读取连接测试结果：{error}"))?;
+        if let Some(status) = child.try_wait().map_err(|error| format!("无法读取连接测试结果：{error}"))? {
+            let read = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| {
+                pipe.recv_timeout(limit.saturating_sub(started.elapsed()))
+                    .map_err(|_| "读取连接测试输出超时。".to_owned())
+            };
+            let stdout = read(stdout)?;
+            let stderr = read(stderr)?;
             return Ok(Output { status, stdout, stderr });
         }
         if started.elapsed() >= limit {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.stop();
             return Err("连接测试超时，请检查网络或代理是否响应。".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -258,11 +278,15 @@ fn http_status(output: &Output) -> Result<(u16, Option<bool>), String> {
     let mut fields = value.trim().split('\t');
     let status = fields.next().unwrap_or_default();
     let proxy_used = match fields.next() { Some("0") => Some(false), Some("1") => Some(true), _ => None };
-    if status == "407" || fields.next() == Some("407") {
+    let tunnel = fields.next();
+    if status == "407" || tunnel == Some("407") {
         return Err("代理拒绝认证。请核对账号、密码和代理的认证方式。".into());
     }
     if output.status.success() {
         if let Ok(code @ 200..=399) = status.parse::<u16>() { return Ok((code, proxy_used)); }
+        if status == "405" && tunnel.is_none_or(|code| !code.starts_with('4') && !code.starts_with('5')) {
+            return Ok((405, proxy_used));
+        }
         if let Ok(code @ 400..=599) = status.parse::<u16>() { return Err(format!("服务器或代理返回 HTTP {code}，请检查代理和目标服务。")); }
     }
     let reason = match (output.status.code(), status) {

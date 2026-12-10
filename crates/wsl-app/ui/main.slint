@@ -119,6 +119,7 @@ export struct SystemRow { name: string, id: string, pretty: string }
 export struct TaskRow { id: string, title: string, subject: string, status: string, detail: string, scratch: string, can-check: bool }
 
 export component Dashboard inherits Window {
+    in property <string> app-version;
     title: "WSL Desktop";
     icon: @image-url("../assets/wsl.png");
     preferred-width: 1100px;
@@ -200,7 +201,9 @@ export component Dashboard inherits Window {
     in property <bool> management-active;
     in property <bool> management-can-cancel;
     in property <float> management-progress: -1;
-    property <string> management-name;
+    in-out property <string> management-name;
+    in property <[string]> management-names;
+    in-out property <int> management-index: -1;
     in-out property <string> file-panel-distro: "";
     in-out property <string> file-panel-path: "/";
     // theme-mode is "system", "dark" or "light"; system follows Windows.
@@ -241,7 +244,8 @@ export component Dashboard inherits Window {
     callback inspect-task(string);
     callback remove-queued(int);
     callback resume-queue();
-    callback queue-dispatched(string, bool);
+    callback queue-dispatched(string, bool, bool);
+    callback queue-wakeup();
     callback hermes-action(int);
     callback return-to-instances();
     // Advanced distro actions.
@@ -491,6 +495,11 @@ export component Dashboard inherits Window {
                                         text: @tr("终端"); min-width: 60px; height: 36px;
                                         enabled: !root.busy;
                                         clicked => { root.terminal(row.name); }
+                                    }
+                                    Button {
+                                        text: "VS Code"; height: 36px;
+                                        enabled: !root.busy;
+                                        clicked => { root.manage(10, row.name, "", "", ""); }
                                     }
                                     if !row.os-known : Button {
                                         text: @tr("识别系统"); min-width: 78px; height: 36px;
@@ -804,7 +813,12 @@ export component Dashboard inherits Window {
                         Text { text: @tr("发行版磁盘 · 移动和扩容前请先备份"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
                             spacing: 8px;
-                            LineEdit { placeholder-text: @tr("已安装的发行版名称"); text <=> root.management-name; horizontal-stretch: 1; }
+                            ComboBox {
+                                model: root.management-names;
+                                current-index <=> root.management-index;
+                                selected(value) => { root.management-name = value; }
+                                horizontal-stretch: 1;
+                            }
                             Button { text: @tr("查看磁盘"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(2, root.management-name, "", "", ""); } }
                             Button { text: @tr("用 VS Code 打开"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(10, root.management-name, "", "", ""); } }
                         }
@@ -1339,7 +1353,7 @@ export component Dashboard inherits Window {
                 Rectangle { vertical-stretch: 1; }
 
                 Text {
-                    text: "WSL Desktop  ·  v0.3.1";
+                    text: "WSL Desktop  ·  v" + root.app-version;
                     color: root.muted; font-size: 11px;
                     horizontal-alignment: center;
                 }

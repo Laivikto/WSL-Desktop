@@ -121,12 +121,6 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 }
             }
             let stage = archive::Scratch::new(parent, if compressed { "backup.tar.gz" } else { "backup.tar" }, task)?;
-            // Prove the commit step can work before spending the export time:
-            // exFAT/FAT32 volumes reject hard links, and discovering that after
-            // an hour of streaming would waste the whole run.
-            if let Err(error) = probe_hard_link(stage.path(), parent) {
-                return Err(format!("目标磁盘无法提交备份文件，请换到 NTFS 分区。{error}"));
-            }
             if compressed {
                 archive::export_gzip(&row.name, stage.path(), level, task)?;
             } else {
@@ -134,10 +128,10 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             }
             task.phase("正在提交备份文件", false);
             task.check_cancelled()?;
-            fs::hard_link(stage.path(), &output).map_err(|error| {
-                format!("无法提交备份，请确认目标为支持硬链接的磁盘且文件不存在。{error}")
-            })?;
-            let output_size = fs::metadata(stage.path()).map(|meta| meta.len()).unwrap_or(0);
+            let output_size = fs::metadata(stage.path()).map_err(io_error)?.len();
+            tempfile::TempPath::try_from_path(stage.path()).map_err(io_error)?
+                .persist_noclobber(&output)
+                .map_err(|error| format!("无法提交备份，请确认目标文件不存在：{}", error.error))?;
             let ratio = match source_size {
                 Some(source) if source > 0 && compressed => {
                     format!(" · 压缩率 {:.0}%", output_size as f64 * 100.0 / source as f64)
@@ -149,12 +143,11 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
         Management::Restore { distro, archive, destination, version } => {
             let (name, version, target) = import_target(distro, version, destination)?;
             let source = absolute(archive)?;
-            let compressed = archive::compressed_extension(&source)?;
-            // Restoring expands the archive, and WSL also writes a VHDX of similar
-            // size. Require room for both plus the decompression stage.
+            archive::compressed_extension(&source)?;
+            // Gzip is imported directly, so the estimate need not reserve a
+            // second staging file. The actual expanded filesystem can be larger.
             if let Ok(length) = fs::metadata(&source).map(|meta| meta.len()) {
-                let factor = if compressed { 3 } else { 1 };
-                archive::ensure_space(target.parent().ok_or("找不到还原目标的上级目录。")?, length.saturating_mul(factor), "还原")?;
+                archive::ensure_space(target.parent().ok_or("找不到还原目标的上级目录。")?, length, "还原")?;
             }
             import_archive(name, version, &target, &source, None, task)
         }
@@ -343,7 +336,10 @@ fn ssh_listener(name: &str) -> Result<String, String> {
         "if command -v ss >/dev/null 2>&1; then printf 'SS\\n'; ss -Hltn 2>/dev/null; fi; \
          if command -v ip >/dev/null 2>&1; then printf 'IP\\n'; ip -4 -o addr show scope global 2>/dev/null; fi; \
          if command -v sshd >/dev/null 2>&1; then printf 'CFG\\n'; sshd -T 2>/dev/null; \
-         elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi"])?;
+         elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi; \
+         printf 'SOCKET\\n'; for unit in ssh.socket sshd.socket; do \
+           if systemctl is-active --quiet \"$unit\"; then systemctl show -p Listen --value \"$unit\"; fi; \
+         done"])?;
     Ok(summarise_listeners(&raw))
 }
 
@@ -353,11 +349,12 @@ fn summarise_listeners(raw: &str) -> String {
     let mut listeners: Vec<String> = Vec::new();
     let mut addresses: Vec<String> = Vec::new();
     let mut ports: Vec<String> = Vec::new();
+    let mut socket_ports = Vec::new();
     let mut listen_addresses: Vec<String> = Vec::new();
     let mut section = "";
     for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
         match line {
-            "SS" | "IP" | "CFG" => { section = line; continue; }
+            "SS" | "IP" | "CFG" | "SOCKET" => { section = line; continue; }
             _ => {}
         }
         match section {
@@ -396,12 +393,24 @@ fn summarise_listeners(raw: &str) -> String {
                     listen_addresses.push(address.to_owned());
                 }
             }
+            "SOCKET" => {
+                let fields = line.split_whitespace();
+                for (address, kind) in fields.clone().zip(fields.skip(1)) {
+                    if kind != "(Stream)" { continue; }
+                    if let Some(port) = address.rsplit(':').next().filter(|port| port.parse::<u16>().is_ok()) {
+                        socket_ports.push(port.to_owned());
+                    }
+                }
+            }
             _ => {}
         }
     }
     // Without a config view assume the well-known SSH port, so a random
     // service listening on 3000 cannot be mistaken for sshd.
+    if !socket_ports.is_empty() { ports = socket_ports; }
     if ports.is_empty() { ports.push("22".into()); }
+    ports.sort_unstable();
+    ports.dedup();
     let matches_ssh = |candidate: &str| {
         candidate.rsplit_once(':').is_some_and(|(_, port)| ports.iter().any(|known| known == port))
     };
@@ -425,7 +434,7 @@ fn summarise_listeners(raw: &str) -> String {
         host.starts_with("127.") || matches!(host.as_str(), "[::1]" | "::1")
     };
     let configured_wildcard = listen_addresses.iter().any(|address| {
-        matches!(address.as_str(), "0.0.0.0" | "*" | "[::]" | "::")
+        matches!(address.as_str(), "0.0.0.0" | "*" | "[::]" | "::") || wildcard(address)
     });
     let loopback_only = !binds.is_empty() && !configured_wildcard
         && !binds.iter().any(|bind| wildcard(bind))
@@ -463,8 +472,9 @@ fn clone_virtual_disk(
     let parent = target.parent().ok_or("找不到克隆目标的上级目录。")?;
     // Track the staging disk in the journal like every other large temporary:
     // a crash mid-copy would otherwise leave tens of GiB orphaned forever.
+    let staging_dir = tempfile::Builder::new().prefix("wsl-desktop-stage-").tempdir_in(parent).map_err(io_error)?;
     let mut staging = tempfile::Builder::new().prefix("wsl-clone-").suffix(".vhdx.part")
-        .tempfile_in(parent).map_err(io_error)?;
+        .tempfile_in(staging_dir.path()).map_err(io_error)?;
     let staging_path = staging.path().to_owned();
     (task.scratch)(&staging_path, false)?;
     archive::copy_virtual_disk(&mut source, staging.as_file_mut(), task)?;
@@ -482,9 +492,6 @@ fn clone_virtual_disk(
             return Err(format!("无法保存克隆磁盘：{}", error.error));
         }
     }
-    // The staging path no longer exists; the journal entry for it must be
-    // cleared so a later cleanup cannot touch the committed disk.
-    (task.scratch)(&staging_path, true)?;
     run_wsl_for(&["--import-in-place", name, disk_arg], Duration::from_secs(3600))
         .map_err(|error| format!("导入未完成。克隆磁盘已保留在 {}，请核对注册状态后再处理。\n{error}", destination.display()))?;
     task.phase("正在核对新发行版和磁盘位置", false);
@@ -515,23 +522,6 @@ fn storage(name: &str) -> Result<PathBuf, String> {
 fn storage(_: &str) -> Result<PathBuf, String> { Err("仅支持 Windows。".into()) }
 
 fn io_error(error: impl std::fmt::Display) -> String { error.to_string() }
-
-/// Check that `parent` can hold a hard link to `file` without creating a
-/// permanent artifact. The probe link is removed immediately.
-fn probe_hard_link(file: &Path, parent: &Path) -> Result<(), String> {
-    let probe = parent.join(format!(".wsl-desktop-link-probe-{}", std::process::id()));
-    let _ = fs::remove_file(&probe);
-    match fs::hard_link(file, &probe) {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&probe);
-            Err(io_error(error))
-        }
-    }
-}
 
 /// Render a byte count with a unit that keeps the number readable.
 fn format_bytes(bytes: u64) -> String {
@@ -586,15 +576,9 @@ fn import_archive(
     task.phase("正在读取备份格式", false);
     if !source.is_file() { return Err("找不到指定的备份文件。".into()); }
     if fs::metadata(source).map_err(io_error)?.len() == 0 { return Err("备份文件为空。".into()); }
-    let mut decompressed;
-    let scratch = if scratch.is_none() && archive::matches_gzip(source)? {
-        decompressed = archive::Scratch::new(target.parent().ok_or("找不到还原目标的上级目录。")?, "restore.tar", task)?;
-        archive::decompress(source, decompressed.path(), task)?;
-        Some(&mut decompressed)
-    } else {
-        if archive::compressed_extension(source)? { return Err("文件名为 .tar.gz，但内容不是 Gzip。".into()); }
-        scratch
-    };
+    if archive::compressed_extension(source)? && !archive::matches_gzip(source)? {
+        return Err("文件名为 .tar.gz，但内容不是 Gzip。".into());
+    }
     let source = scratch.as_deref().map_or(source, archive::Scratch::path);
     task.phase("WSL 正在导入并注册发行版", false);
     task.check_cancelled()?;
@@ -605,7 +589,7 @@ fn import_archive(
     fs::create_dir(target).map_err(io_error)?;
     let result = run_wsl_for(&["--import", name, destination_arg, input_arg, "--version", version], Duration::from_secs(3600));
     if let Err(error) = result {
-        if let Some(stage) = scratch { stage.retain(); }
+        let _ = fs::remove_dir(target);
         return Err(format!("导入未完成。请检查 WSL 注册状态和目标目录后再重试。\n{error}"));
     }
     if let Some(stage) = scratch { (task.scratch)(stage.path(), false)?; }
@@ -692,7 +676,7 @@ fn decode_config(bytes: &[u8]) -> String {
 
 fn write_config(path: &Path, parent: &Path, updated: &str, original: &str) -> Result<(), String> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
-    temporary.write_all(updated.as_bytes()).map_err(io_error)?;
+    temporary.write_all(updated.trim_start_matches('\u{feff}').as_bytes()).map_err(io_error)?;
     temporary.as_file().sync_all().map_err(io_error)?;
     if read_config(path)? != original {
         return Err(".wslconfig 已被其他程序修改，请重新读取后保存。".into());
@@ -715,7 +699,9 @@ fn save_wsl2(path: &Path, current: &str, updated: &str, label: &str) -> Result<S
         prune_config_backups(parent, CONFIG_BACKUP_KEEP);
         let mut backup = tempfile::Builder::new().prefix(".wslconfig.backup-")
             .tempfile_in(parent).map_err(io_error)?;
-        backup.write_all(current.as_bytes()).map_err(io_error)?;
+        let original = fs::read(path).map_err(io_error)?;
+        if decode_config(&original) != current { return Err(".wslconfig 已被修改，请重新读取后保存。".into()); }
+        backup.write_all(&original).map_err(io_error)?;
         backup.as_file().sync_all().map_err(io_error)?;
         Some(backup.keep().map_err(io_error)?.1)
     } else { None };

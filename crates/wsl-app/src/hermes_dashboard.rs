@@ -8,6 +8,7 @@ use std::{
 
 pub struct Session {
     child: wsl_core::ManagedChild,
+    diagnostics: std::sync::mpsc::Receiver<String>,
     port: u16,
 }
 
@@ -22,12 +23,13 @@ pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
         }
         slot.take();
     }
-    let chosen = port();
-    let mut active = Session { child: wsl_core::hermes::dashboard(chosen)?, port: chosen };
+    let chosen = port().map_err(|error| format!("无法分配 Hermes 本地端口：{error}"))?;
+    let (child, diagnostics) = wsl_core::hermes::dashboard(chosen)?;
+    let mut active = Session { child, diagnostics, port: chosen };
     let until = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = active.child.try_wait().map_err(|error| error.to_string())? {
-            let detail = wsl_core::hermes::dashboard_error(&mut active.child);
+            let detail = active.diagnostics.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
             return Err(if detail.is_empty() {
                 format!("Hermes 配置面板提前退出（{status}）。可从专用终端查看 Hermes 的启动提示。")
             } else {
@@ -40,7 +42,8 @@ pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
             return show(port);
         }
         if Instant::now() >= until {
-            let detail = wsl_core::hermes::dashboard_error(&mut active.child);
+            active.child.stop();
+            let detail = active.diagnostics.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
             return Err(if detail.is_empty() {
                 "等待本机 Hermes 配置面板超时。请检查 WSL 本机端口转发和 Hermes 的安装状态。".into()
             } else {
@@ -54,12 +57,11 @@ pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
 /// Pick a loopback port for the panel.
 ///
 /// A Windows bind only proves the port is free on the Windows side; the panel
-/// binds inside the distribution. Retry a few candidates so a stale binding on
-/// either side does not fail the whole action.
-fn port() -> u16 {
+/// binds inside the distribution.
+fn port() -> std::io::Result<u16> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|reservation| reservation.local_addr())
-        .map_or(0, |address| address.port())
+        .map(|address| address.port())
 }
 
 fn ready(port: u16) -> bool {

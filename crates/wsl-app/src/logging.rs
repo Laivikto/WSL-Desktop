@@ -14,7 +14,7 @@ const DAY: i64 = 86_400;
 /// Serialises every write inside this process. `append_level` used to race with
 /// itself when the streaming and UI threads logged at the same moment, which
 /// could split a rolled part or interleave a half line.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static WRITE_SETTINGS: Mutex<Option<(PathBuf, std::time::Instant, Settings)>> = Mutex::new(None);
 /// Default cap for a single daily log file. When a file would exceed this,
 /// the next day's file is used instead so no single file grows unbounded.
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -196,8 +196,11 @@ pub fn append(data: &Path, message: &str) -> Result<(), String> {
 
 /// Write a message at `level`, unless the configured minimum filters it out.
 pub fn append_level(data: &Path, level: Level, message: &str) -> Result<(), String> {
-    let _guard = WRITE_LOCK.lock().map_err(|_| "日志写入锁已损坏。".to_owned())?;
-    let settings = Settings::load(data)?;
+    let mut cached = WRITE_SETTINGS.lock().map_err(|_| "日志写入锁已损坏。".to_owned())?;
+    if cached.as_ref().is_none_or(|(path, checked, _)| path != data || checked.elapsed().as_secs() >= 1) {
+        *cached = Some((data.to_owned(), std::time::Instant::now(), Settings::load(data)?));
+    }
+    let (_, _, settings) = cached.as_ref().expect("settings loaded above");
     if level > settings.level { return Ok(()); }
     write_daily(&settings.folder, Utc::now(), settings.max_bytes, level, message)
 }
@@ -225,6 +228,9 @@ pub fn cleanup(data: &Path, force: bool) -> Result<(Settings, Option<(u64, u64)>
 /// retention sweep still recognises them.
 fn write_daily(folder: &Path, timestamp: DateTime<Utc>, max_bytes: u64, level: Level, message: &str) -> Result<(), String> {
     fs::create_dir_all(folder).map_err(error_text)?;
+    let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(folder.join(".wsl-desktop-log-write.lock")).map_err(error_text)?;
+    guard.lock().map_err(error_text)?;
     // Multi-line errors used to break the one-record-per-line format, which
     // made the reader and the size accounting see phantom entries.
     let message = message.replace('\r', "").replace('\n', "\\n");

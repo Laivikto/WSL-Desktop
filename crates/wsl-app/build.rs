@@ -119,10 +119,17 @@ fn scan_windows_sdk() -> Option<String> {
         let sdk = root.join("Windows Kits/10/bin");
         let Ok(versions) = std::fs::read_dir(&sdk) else { continue };
         let mut candidates: Vec<PathBuf> = versions.flatten().map(|entry| entry.path()).collect();
-        // Prefer the newest SDK; directory names sort by version string.
-        candidates.sort();
+        candidates.sort_by_cached_key(|path| {
+            path.file_name()?.to_str()?.split('.').map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>().ok()
+        });
         for version in candidates.into_iter().rev() {
-            for arch in ["x64", "x86"] {
+            let arches = if env::var("HOST").is_ok_and(|host| host.starts_with("aarch64")) {
+                ["arm64", "x64", "x86"]
+            } else {
+                ["x64", "x86", "arm64"]
+            };
+            for arch in arches {
                 let candidate = version.join(arch).join("rc.exe");
                 if candidate.is_file() { return Some(candidate.to_string_lossy().into_owned()); }
             }
