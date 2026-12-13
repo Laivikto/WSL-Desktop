@@ -84,6 +84,12 @@ impl Journal {
     fn recover_scratch(&mut self) -> bool {
         let mut changed = false;
         for record in &mut self.records {
+            if record["status"] != "进行中" && record["scratch"]["handed_off"] == true
+                && record["scratch"]["path"].as_str().is_some_and(|path| matches!(Path::new(path).try_exists(), Ok(false))) {
+                record.as_object_mut().unwrap().remove("scratch");
+                changed = true;
+                continue;
+            }
             if record["status"] == "进行中" || record["scratch"]["handed_off"] != false {
                 continue;
             }
@@ -179,7 +185,7 @@ pub fn inspect_pending(folder: &Path, id: &str) -> Result<String, String> {
         }
     }
     if let Some(path) = target.filter(|path| path.is_absolute()) {
-        let shown = path.display().to_string();
+        let shown = wsl_core::display_windows_path(&path.to_string_lossy());
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_file() => evidence.push(i18n::t("task.target_file",
                 &[("path", &shown), ("size", &metadata.len().to_string())])),
@@ -254,6 +260,21 @@ mod tests {
         drop(task);
         assert!(inspect_pending(folder.path(), &id).unwrap().contains("文件存在，7 字节"));
         assert_eq!(snapshot(folder.path()).unwrap()[0]["status"], INTERRUPTED);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_handed_off_archive_is_not_reported_as_preserved() {
+        let folder = tempfile::tempdir().unwrap();
+        let stage = folder.path().join("wsl-desktop-stage-test");
+        fs::create_dir(&stage).unwrap();
+        let archive = stage.join("clone.tar");
+        fs::write(&archive, b"data").unwrap();
+        let mut task = Journal::begin(folder.path(), "克隆", "dev").unwrap();
+        task.scratch(&archive, true).unwrap();
+        drop(task);
+        fs::remove_file(archive).unwrap();
+        assert!(snapshot(folder.path()).unwrap()[0]["scratch"].is_null());
     }
 
     #[cfg(windows)]

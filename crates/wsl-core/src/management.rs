@@ -72,7 +72,7 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 Some(false) => Ok("发行版已停止，启动后可读取 Linux 磁盘用量。".into()),
                 None => Ok("运行状态未知，暂时无法读取 Linux 磁盘用量。".into()),
             };
-            Ok(format!("注册目录：{}\nVHDX 文件长度：{size}\n{}", disk.display(),
+            Ok(format!("注册目录：{}\nVHDX 文件长度：{size}\n{}", super::display_windows_path(&disk.to_string_lossy()),
                 linux_usage.unwrap_or_else(|error| format!("Linux 磁盘用量暂不可用：{error}"))))
         }
         Management::Move { distro, destination } => {
@@ -90,7 +90,7 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             }
             task.phase("正在移动发行版，由 WSL 管理磁盘文件", false);
             run_wsl_for(&["--manage", &row.name, "--move", path_text(&target)?], long)?;
-            Ok(format!("移动已完成。当前注册目录：{}", storage(&row.name)?.display()))
+            Ok(format!("移动已完成。当前注册目录：{}", super::display_windows_path(&storage(&row.name)?.to_string_lossy())))
         }
         Management::Resize { distro, size } => {
             let row = instance(distro)?;
@@ -99,6 +99,7 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             }
             let size = format!("{}GB", gib(size, false)?);
             task.phase("正在扩展虚拟磁盘，由 WSL 调整文件系统", false);
+            run_wsl(&["--shutdown"])?;
             run_wsl_for(&["--manage", &row.name, "--resize", &size], long)?;
             Ok("虚拟磁盘扩容命令已完成。".into())
         }
@@ -143,11 +144,11 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
         Management::Restore { distro, archive, destination, version } => {
             let (name, version, target) = import_target(distro, version, destination)?;
             let source = absolute(archive)?;
-            archive::compressed_extension(&source)?;
+            let compressed = archive::compressed_extension(&source)?;
             // Gzip is imported directly, so the estimate need not reserve a
             // second staging file. The actual expanded filesystem can be larger.
             if let Ok(length) = fs::metadata(&source).map(|meta| meta.len()) {
-                archive::ensure_space(target.parent().ok_or("找不到还原目标的上级目录。")?, length, "还原")?;
+                archive::ensure_space(target.parent().ok_or("找不到还原目标的上级目录。")?, if compressed { length.saturating_mul(3) } else { length }, "还原")?;
             }
             import_archive(name, version, &target, &source, None, task)
         }
@@ -199,7 +200,10 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 if mode == "stop" && run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", socket_name]).is_ok() {
                     run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", "stop", socket_name])?;
                 }
-                run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, service])?;
+                let use_socket = mode == "start" && ["is-active", "is-enabled"].iter().any(|check|
+                    run_wsl(&["--distribution", &row.name, "--exec", "systemctl", check, "--quiet", socket_name]).is_ok());
+                let unit = if use_socket { socket_name } else { service };
+                run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, unit])?;
             }
             let state = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", service])?;
             let socket = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", socket_name])
@@ -222,11 +226,8 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             // Warn about the missing WSL extension before launching, because the
             // window opens but then fails to connect with a confusing error.
             let extension = ensure_wsl_extension(&executable);
-            let encoded: String = row.name.bytes().map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() }
-                else { format!("%{b:02X}") }
-            }).collect();
-            Command::new(&executable).arg("--folder-uri").arg(format!("vscode-remote://wsl+{encoded}/"))
+            let uri = code_home_uri(&row.name)?;
+            Command::new(&executable).arg("--folder-uri").arg(uri)
                 .spawn().map_err(io_error)?;
             Ok(match extension {
                 Ok(true) => "已向 VS Code 发出连接请求，WSL 扩展已安装。".into(),
@@ -238,11 +239,8 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             let row = instance(distro)?;
             let path = code_executable(Some(executable.trim()))?;
             let extension = ensure_wsl_extension(&path);
-            let encoded: String = row.name.bytes().map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() }
-                else { format!("%{b:02X}") }
-            }).collect();
-            Command::new(&path).arg("--folder-uri").arg(format!("vscode-remote://wsl+{encoded}/"))
+            let uri = code_home_uri(&row.name)?;
+            Command::new(&path).arg("--folder-uri").arg(uri)
                 .spawn().map_err(io_error)?;
             Ok(match extension {
                 Ok(true) => format!("已用 {} 向 VS Code 发出连接请求，WSL 扩展已安装。", path.display()),
@@ -263,6 +261,18 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
 fn instance(name: &str) -> Result<Distribution, String> {
     distributions()?.into_iter().find(|row| row.name.eq_ignore_ascii_case(name.trim()))
         .ok_or_else(|| format!("找不到发行版「{}」。", name.trim()))
+}
+
+fn code_home_uri(name: &str) -> Result<String, String> {
+    let home = run_wsl(&["--distribution", name, "--exec", "/bin/sh", "-c", "printf '%s' \"$HOME\""])?;
+    if !home.starts_with('/') || home.chars().any(char::is_control) {
+        return Err("无法读取 Linux 主目录。".into());
+    }
+    let encode = |text: &str| text.bytes().map(|b| {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() }
+        else { format!("%{b:02X}") }
+    }).collect::<String>();
+    Ok(format!("vscode-remote://wsl+{}{}", encode(name), home.split('/').map(encode).collect::<Vec<_>>().join("/")))
 }
 
 /// Locate `Code.exe`: an explicit override wins, otherwise the usual
@@ -288,6 +298,9 @@ fn code_executable(override_path: Option<&str>) -> Result<PathBuf, String> {
     if let Some(programs) = std::env::var_os("ProgramFiles(x86)") {
         candidates.push(PathBuf::from(programs).join("Microsoft VS Code/Code.exe"));
     }
+    let insiders: Vec<_> = candidates.iter().filter_map(|path| path.parent()?.parent())
+        .map(|dir| dir.join("Microsoft VS Code Insiders/Code - Insiders.exe")).collect();
+    candidates.extend(insiders);
     candidates.into_iter().find(|path| path.is_file())
         .ok_or_else(|| "未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。".into())
 }
@@ -334,7 +347,7 @@ fn ssh_listener(name: &str) -> Result<String, String> {
     // `sshd_config.d/*.conf`, so it reports the real ports and addresses.
     let raw = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
         "if command -v ss >/dev/null 2>&1; then printf 'SS\\n'; ss -Hltn 2>/dev/null; fi; \
-         if command -v ip >/dev/null 2>&1; then printf 'IP\\n'; ip -4 -o addr show scope global 2>/dev/null; fi; \
+         if command -v ip >/dev/null 2>&1; then printf 'IP\\n'; ip -o addr show scope global 2>/dev/null; fi; \
          if command -v sshd >/dev/null 2>&1; then printf 'CFG\\n'; sshd -T 2>/dev/null; \
          elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi; \
          printf 'SOCKET\\n'; for unit in ssh.socket sshd.socket; do \
@@ -349,6 +362,7 @@ fn summarise_listeners(raw: &str) -> String {
     let mut listeners: Vec<String> = Vec::new();
     let mut addresses: Vec<String> = Vec::new();
     let mut ports: Vec<String> = Vec::new();
+    let mut socket_addresses = Vec::new();
     let mut socket_ports = Vec::new();
     let mut listen_addresses: Vec<String> = Vec::new();
     let mut section = "";
@@ -372,15 +386,15 @@ fn summarise_listeners(raw: &str) -> String {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 // Drop the loopback interface entirely: its address is not
                 // reachable from Windows even when it looks like a real one.
-                let iface = fields.iter().position(|field| *field == "inet")
+                let iface = fields.iter().position(|field| matches!(*field, "inet" | "inet6"))
                     .and_then(|index| index.checked_sub(1))
                     .and_then(|index| fields.get(index))
                     .copied();
                 if iface == Some("lo") { continue; }
-                if let Some(index) = fields.iter().position(|field| *field == "inet") {
+                if let Some(index) = fields.iter().position(|field| matches!(*field, "inet" | "inet6")) {
                     if let Some(cidr) = fields.get(index + 1) {
                         if let Some(address) = cidr.split('/').next() {
-                            if !address.starts_with("127.") { addresses.push(address.to_owned()); }
+                            if !address.starts_with("127.") { addresses.push(if address.contains(':') { format!("[{address}]") } else { address.to_owned() }); }
                         }
                     }
                 }
@@ -399,6 +413,7 @@ fn summarise_listeners(raw: &str) -> String {
                     if kind != "(Stream)" { continue; }
                     if let Some(port) = address.rsplit(':').next().filter(|port| port.parse::<u16>().is_ok()) {
                         socket_ports.push(port.to_owned());
+                        socket_addresses.push(address.to_owned());
                     }
                 }
             }
@@ -407,7 +422,7 @@ fn summarise_listeners(raw: &str) -> String {
     }
     // Without a config view assume the well-known SSH port, so a random
     // service listening on 3000 cannot be mistaken for sshd.
-    if !socket_ports.is_empty() { ports = socket_ports; }
+    if !socket_ports.is_empty() { ports = socket_ports; listen_addresses = socket_addresses; }
     if ports.is_empty() { ports.push("22".into()); }
     ports.sort_unstable();
     ports.dedup();
@@ -438,9 +453,9 @@ fn summarise_listeners(raw: &str) -> String {
     });
     let loopback_only = !binds.is_empty() && !configured_wildcard
         && !binds.iter().any(|bind| wildcard(bind))
-        && binds.iter().any(|bind| loopback(bind));
+        && binds.iter().all(|bind| loopback(bind));
     if loopback_only {
-        parts.push("只监听回环地址，发行版外的客户端无法连接。请把 /etc/ssh/sshd_config 的 ListenAddress 改为 0.0.0.0 后重启 ssh 服务。".into());
+        parts.push("只监听回环地址，发行版外的客户端无法连接。请检查 SSH 套接字或服务的监听设置。".into());
     }
     if parts.is_empty() {
         return "\n未能读取监听地址，请确认 ss 或 ip 命令可用，并且 SSH 服务已启动。".into();
@@ -585,14 +600,26 @@ fn import_archive(
     let destination_arg = path_text(target)?;
     let input_arg = path_text(source)?;
     if fs::metadata(source).map_err(io_error)?.len() == 0 { return Err("备份文件为空。".into()); }
-    if let Some(stage) = scratch.as_deref() { stage.handoff(task)?; }
     fs::create_dir(target).map_err(io_error)?;
-    let result = run_wsl_for(&["--import", name, destination_arg, input_arg, "--version", version], Duration::from_secs(3600));
-    if let Err(error) = result {
-        let _ = fs::remove_dir(target);
-        return Err(format!("导入未完成。请检查 WSL 注册状态和目标目录后再重试。\n{error}"));
+    if let Some(stage) = scratch.as_deref() {
+        if let Err(error) = stage.handoff(task) {
+            let _ = fs::remove_dir(target);
+            return Err(error);
+        }
     }
-    if let Some(stage) = scratch { (task.scratch)(stage.path(), false)?; }
+    let mut interrupted = false;
+    let result = super::run_wsl_tracked(&["--import", name, destination_arg, input_arg, "--version", version],
+        Duration::from_secs(3600), &mut interrupted);
+    if !interrupted && result.is_err() { let _ = fs::remove_dir(target); }
+    if let Some(stage) = scratch {
+        if interrupted {
+            stage.retain();
+        } else if let Err(error) = (task.scratch)(stage.path(), false) {
+            stage.retain();
+            return Err(format!("{}\n更新临时归档记录失败：{error}", result.err().unwrap_or_else(|| "导入命令已完成".into())));
+        }
+    }
+    result.map_err(|error| format!("导入未完成。请检查 WSL 注册状态和目标目录后再重试。\n{error}"))?;
     task.phase("正在核对新发行版的注册信息", false);
     let created = instance(name)?;
     if created.version.map(|number| number.to_string()).as_deref() != Some(version) {
@@ -893,6 +920,12 @@ mod tests {
 
         // Nothing recognisable must produce a clear message, not an empty tail.
         assert!(summarise_listeners("").contains("未能读取监听地址"));
+    }
+
+    #[test]
+    fn socket_overrides_service_binds() {
+        let raw = "SS\nLISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\nCFG\nlistenaddress 0.0.0.0:22\nSOCKET\n127.0.0.1:2222 (Stream)";
+        assert!(summarise_listeners(raw).contains("只监听回环"));
     }
 
     #[test]

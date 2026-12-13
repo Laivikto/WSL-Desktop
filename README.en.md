@@ -7,7 +7,7 @@ WSL Desktop is a graphical WSL manager for Windows 11 built with Rust and Slint.
 ## Download and first run
 
 1. On Windows 11 x64, open the [latest release](https://github.com/Laivikto/WSL-Desktop/releases/latest) and download `WSL-Desktop.exe` under **Assets**.
-2. Put the EXE in a folder you can write to and double-click it. The app saves settings and logs alongside the EXE when possible and uses the local temporary directory otherwise. Check **Settings** for the actual location.
+2. Put the EXE in a folder you can write to and double-click it. The app saves settings and logs alongside the EXE when possible and falls back to %LOCALAPPDATA%\WSL-Desktop, then to the temporary directory if necessary. Check **Settings** for the actual location.
 3. Open **My distributions** and click **Refresh**. To cross-check distribution names, running states, and WSL versions, run `wsl -l -v` in Windows Terminal.
 
 If a distribution shows an unknown state, the app found its registration but could not read its live status. Check the logs in **Settings**. If the logs show `Wsl/E_ACCESSDENIED` and your terminal can list distributions, close the app, launch the EXE from that terminal, and refresh.
@@ -46,11 +46,11 @@ cargo build --release --locked
 
 ## Usage notes
 
-- **Backup and restore.** Stop the source distribution and save the backup as `.tar` or `.tar.gz` on a volume that supports hard links, such as NTFS. Restore with a new distribution name and a destination directory that does not exist yet. Restoring a compressed backup requires free space for a temporary TAR.
+- **Backup and restore.** Stop the source distribution and save the backup as `.tar` or `.tar.gz`. Restore with a new distribution name and a destination directory that does not exist yet. WSL imports compressed backups directly. The free-space check uses three times the compressed size. Actual usage may be higher. Resize shuts down WSL after checking that all distributions are stopped.
 - **Canceling an online installation.** If WSL has started registration, the canceled task may require verification. Check the distribution list and destination directory before retrying.
 - **Resource settings.** CPU, memory, swap, and automatic proxy settings are written to the current Windows user's `.wslconfig`. They usually take effect after all WSL instances stop and WSL starts again. The app's proxy settings for connection tests are independent of WSL downloads.
 - **SSH.** The distribution must be running with systemd enabled and OpenSSH Server installed. You can check, start, or stop the service from the app. Remote connectivity depends on your WSL networking and firewall settings.
-- **Hermes.** In **Resources and backups**, use the **Hermes Agent** section to create `Hermes-Agent` from a trusted Linux rootfs TAR, or use a registered WSL 2 distribution with that name. Installation requires `curl`, `bash`, and `flock`. Testing on Ubuntu 24.04 also required `libatomic1`. After installation, check the installed version and open the local-only dashboard to configure model sign-in and API keys.
+- **Hermes.** In **Resources and backups**, use the **Hermes Agent** section to create `Hermes-Agent` from a trusted Linux rootfs TAR, or use a registered WSL 2 distribution with that name. Installation requires `curl`, `bash`, `flock` and `sha256sum`. Hermes supports direct connections, the Windows proxy resolved for the installer, and unauthenticated custom proxies. Authenticated proxies are available for connection tests only. In WSL 2 NAT mode, loopback points to Linux. Use a proxy reachable from WSL. Testing on Ubuntu 24.04 also required `libatomic1`. After installation, check the installed version and open the local-only dashboard to configure model sign-in and API keys.
 
 ## Local MCP
 

@@ -36,6 +36,7 @@ script=$(mktemp)
 trap 'rm -f -- "$script"' EXIT
 # Honour the proxy the user configured for this app; without this the download
 # ignores a working corporate proxy and fails with a bare curl error.
+unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
 if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
     export https_proxy="$WSLD_HERMES_PROXY" HTTPS_PROXY="$WSLD_HERMES_PROXY"
     export http_proxy="$WSLD_HERMES_PROXY" HTTP_PROXY="$WSLD_HERMES_PROXY"
@@ -44,7 +45,7 @@ if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
 fi
 # Hermes v1.0.0, immutable upstream revision and SHA-256 of scripts/install.sh.
 revision=2e0157dd930767521e3f9ed1a7f61a7b59a0576d
-curl --disable --fail --silent --location --proto '=https' --proto-redir '=https' \
+curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 15 --max-time 120 --output "$script" \
     "https://raw.githubusercontent.com/NousResearch/hermes-agent/$revision/scripts/install.sh" || {
     printf '%s\n' 'Could not download the pinned Hermes installer.' >&2
@@ -95,11 +96,15 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
         return Ok(format!("Hermes 已安装 · {version}"));
     }
     task.phase("正在专用实例中安装 Hermes，可能需要几分钟", true);
+    if proxy.is_some_and(|(address, _)| address.contains('@')) {
+        return Err("Hermes 不接受带凭据的代理地址。".into());
+    }
     let install = guest(&name, INSTALL);
     // The install can legitimately take many minutes, so let the caller cancel
     // it instead of blocking for the full timeout with no way out.
     let timeout = Duration::from_secs(1800);
     let mut command = background_wsl(&install);
+    command.env_remove("WSLD_HERMES_PROXY").env_remove("WSLD_HERMES_BYPASS");
     if let Some((address, bypass)) = proxy {
         let mut wslenv = std::env::var("WSLENV").unwrap_or_default();
         if !wslenv.is_empty() { wslenv.push(':'); }
@@ -148,12 +153,14 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
     };
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
-    let detail = if proxy.is_some() {
-        // Installer and dependency output can include authenticated proxy URLs.
-        String::new()
-    } else {
-        tail.lock().map(|kept| String::from_utf8_lossy(&kept).trim().to_owned()).unwrap_or_default()
-    };
+    let mut detail = tail.lock().map(|kept| String::from_utf8_lossy(&kept).trim().to_owned()).unwrap_or_default();
+    if let Some((address, _)) = proxy {
+        detail = detail.replace(address, "[proxy]");
+        let host = address.split_once("://").map_or("", |(_, host)| host);
+        if host.starts_with("127.") || host.starts_with("[::1]:") || host.to_ascii_lowercase().starts_with("localhost:") {
+            detail.push_str("\nWSL 2 NAT 模式下，回环地址指向 Linux。请核对代理是否可从 WSL 访问，或使用镜像网络。");
+        }
+    }
     if !status.success() {
         return Err(format!("Hermes 安装未完成。安装日志位于该实例当前用户的 ~/.hermes/logs/install.log。\n{detail}"));
     }

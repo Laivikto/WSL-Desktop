@@ -19,7 +19,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
         std::process::exit(match mcp::serve() {
             Ok(()) => 0,
-            Err(_) => 1,
+            Err(error) => { eprintln!("WSL Desktop MCP: {error}"); 1 },
         });
     }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--check-catalog") {
@@ -74,6 +74,19 @@ fn main() -> Result<(), slint::PlatformError> {
         let result = apply_language(&window, index)
             .and_then(|code| save_language(&language_file, code).map_err(|error| error.to_string()));
         window.set_language_error(result.err().unwrap_or_default().into());
+        if !window.get_proxy_busy() { window.set_proxy_notice(i18n::notice(&window.get_proxy_source()).into()); }
+        if !window.get_hermes_busy() { window.set_hermes_message(i18n::notice(&window.get_hermes_source()).into()); }
+        if !window.get_light_busy() { window.set_light_notice(i18n::notice(&window.get_light_source()).into()); }
+        if !window.get_management_active() {
+            let source = window.get_management_source();
+            let text = i18n::notice(&source);
+            window.set_management_message(if window.get_management_failed() {
+                i18n::t("manage.failed", &[("error", &text)])
+            } else { text }.into());
+        }
+        if !window.get_advanced_notice().is_empty() {
+            window.set_advanced_notice(i18n::notice(&window.get_advanced_source()).into());
+        }
         window.invoke_refresh_tasks();
         // Re-render the already-painted dynamic text: it was formatted in the
         // previous language and otherwise stays stale until something changes.
@@ -102,6 +115,17 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // The native window does not exist until the event loop runs, so retry a
     // few times and stop as soon as the handle is found.
+    let theme_timer = slint::Timer::default();
+    let theme_ui = ui.as_weak();
+    theme_timer.start(slint::TimerMode::Repeated, Duration::from_secs(2), move || {
+        let Some(window) = theme_ui.upgrade() else { return };
+        if window.get_theme_mode() == "system" {
+            if let Some(dark) = windows_prefers_dark().filter(|dark| *dark != window.get_dark()) {
+                window.set_dark(dark);
+                apply_dark_titlebar(dark);
+            }
+        }
+    });
     let titlebar_ui = ui.as_weak();
     let titlebar_timer = Rc::new(RefCell::new(slint::Timer::default()));
     let timer_handle = Rc::clone(&titlebar_timer);
@@ -142,7 +166,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let worker_log = data.clone();
     let run = Rc::new(move |action: Option<(String, Action)>, automatic: bool| {
         let Some(window) = refresh_ui.upgrade() else { return };
-        if window.get_busy() { return; }
+        if window.get_busy() {
+            let Some((name, Action::OpenTerminal | Action::Start | Action::Stop | Action::Restart)) = action.as_ref() else { return };
+            if !can_run_light(&window, name) { return; }
+            window.set_light_busy(true);
+        }
         window.set_busy(true);
         if !automatic {
             window.set_failed(false);
@@ -273,6 +301,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let files_ui = ui.as_weak();
     ui.on_open_files_at(move |name, path| {
         let Some(window) = files_ui.upgrade() else { return };
+        if !can_run_light(&window, &name) { return; }
         match wsl_core::open_files_at(name.as_str(), path.as_str()) {
             Ok(()) => {}
             Err(error) => {
@@ -368,7 +397,7 @@ fn main() -> Result<(), slint::PlatformError> {
     })));
     match &*pending.borrow() {
         Ok(queue) => update_queue_view(&ui, queue),
-        Err(error) => ui.set_queue_notice(i18n::notice(error).into()),
+        Err(error) => { ui.set_queue_paused(true); ui.set_queue_notice(i18n::notice(error).into()); }
     }
     // Publish the queue to the language handler now that it exists.
     *language_queue.borrow_mut() = Some(Rc::clone(&pending));
@@ -394,6 +423,9 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         window.set_busy(true);
         window.set_management_active(true);
+        window.set_active_kind(kind);
+        window.set_active_source(if matches!(kind, 8 | 14) { wsl_core::hermes::DISTRO.into() } else { name.clone() });
+        window.set_active_target(if matches!(kind, 11 | 12) { first.clone() } else { "".into() });
         window.set_management_progress(-1.0);
         task_cancelled.store(false, Ordering::Release);
         window.set_management_message(i18n::t("manage.working", &[]).into());
@@ -465,21 +497,30 @@ fn main() -> Result<(), slint::PlatformError> {
                 drop(record);
                 update_task_view(&folder, reply.clone());
             }
-            let refresh_after_install = is_install && result.is_ok();
+            let refresh_after_install = is_install && dispatch_id.is_none() && result.is_ok();
+            let cancelled_by_user = result.as_ref().is_err_and(|e| e.starts_with("任务已取消") || e.starts_with("已请求停止"));
             let succeeded = result.is_ok() && journal_error.borrow().is_none();
             let journal_error = journal_error.into_inner();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
-                window.set_busy(false);
+                window.set_busy(window.get_light_busy());
                 window.set_management_active(false);
                 window.set_management_can_cancel(false);
                 window.set_management_progress(-1.0);
+                let source = match &result { Ok(text) | Err(text) => text };
+                window.set_management_source(match &journal_error {
+                    Some(error) => format!("{source}\n{error}"),
+                    None => source.clone(),
+                }.into());
+                window.set_management_failed(result.is_err() && !cancelled_by_user);
+                if is_hermes_install { window.set_hermes_source(source.as_str().into()); }
                 let message = match result {
                     Ok(message) => i18n::notice(&message),
+                    Err(error) if cancelled_by_user => i18n::notice(&error),
                     Err(error) => i18n::t("manage.failed", &[("error", &i18n::notice(&error))]),
                 };
                 if let Some(id) = dispatch_id {
-                    window.invoke_queue_dispatched(id.into(), dispatched, succeeded);
+                    window.invoke_queue_dispatched(id.into(), dispatched, succeeded, cancelled_by_user);
                 }
                 if is_install {
                     window.set_catalog_message(message.clone().into());
@@ -494,12 +535,52 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
+    let light_data = data.clone();
     let submit_pending = Rc::clone(&pending);
     let start_now = Rc::clone(&start_management);
     let submit_ui = ui.as_weak();
     let submit_next = Rc::clone(&next_queue);
     let submit = Rc::new(move |request: ManagementRequest| {
         let Some(window) = submit_ui.upgrade() else { return };
+        if request.description().is_none() && matches!(request.kind, 0 | 1 | 2 | 9 | 10 | 15) {
+            let target = if request.kind == 9 { wsl_core::hermes::DISTRO } else { request.name.as_str() };
+            if !can_run_light(&window, target) {
+                window.set_light_notice(i18n::notice("已有任务正在运行，请完成后重试。").into());
+                return;
+            }
+            window.set_light_busy(true);
+            window.set_busy(true);
+            window.set_light_notice(i18n::t("manage.working", &[]).into());
+            let reply = window.as_weak();
+            let folder = light_data.clone();
+            std::thread::spawn(move || {
+                let ManagementRequest { kind, name, first, second, third } = request;
+                let cancel = AtomicBool::new(false);
+                let task = TaskReporter { cancelled: &cancel, report: &|_| {}, scratch: &|_, _| Ok(()) };
+                let result = run_management(kind, &name, &first, &second, &third, &task, &folder);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(window) = reply.upgrade() else { return };
+                    window.set_light_busy(false);
+                    window.set_busy(window.get_management_active());
+                    if kind == 0 {
+                        if let Ok(text) = &result {
+                            window.set_cpu_value(resource_input(text, "processors").into());
+                            window.set_mem_value(resource_input(text, "memory").into());
+                            window.set_swap_value(resource_input(text, "swap").into());
+                        }
+                    }
+                    let source = result.unwrap_or_else(|e| e);
+                    window.set_light_source(source.as_str().into());
+                    if kind == 9 { window.set_hermes_source(source.as_str().into()); }
+                    let message = i18n::notice(&source);
+                    if kind == 9 { window.set_hermes_message(message.clone().into()); }
+                    if matches!(kind, 10 | 15) { window.set_message(message.clone().into()); }
+                    window.set_light_notice(message.into());
+                    window.invoke_queue_wakeup();
+                });
+            });
+            return;
+        }
         if request.description().is_none() {
             if window.get_busy() {
                 window.set_management_message(i18n::notice("已有任务正在运行，请完成后重试。").into());
@@ -540,7 +621,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let dashboard_session = Arc::new(Mutex::new(None));
     ui.on_hermes_action(move |action| {
         let Some(window) = hermes_ui.upgrade() else { return };
-        if window.get_hermes_busy() || window.get_busy() { return; }
+        if window.get_hermes_busy() || !can_run_light(&window, wsl_core::hermes::DISTRO) { return; }
         window.set_hermes_busy(true);
         window.set_hermes_message(if action == 0 {
             i18n::t("hermes.checking", &[])
@@ -561,7 +642,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = reply.upgrade() {
                     window.set_hermes_busy(false);
-                    window.set_hermes_message(i18n::notice(&result.unwrap_or_else(|error| error)).into());
+                    window.invoke_queue_wakeup();
+                    let source = result.unwrap_or_else(|error| error);
+                    window.set_hermes_source(source.as_str().into());
+                    window.set_hermes_message(i18n::notice(&source).into());
                 }
             });
         });
@@ -570,7 +654,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let completion_state = Rc::clone(&pending);
     let completion_ui = ui.as_weak();
     let completion_run = Rc::clone(&run);
-    ui.on_queue_dispatched(move |id, recorded, succeeded| {
+    ui.on_queue_dispatched(move |id, recorded, succeeded, cancelled| {
         let Some(window) = completion_ui.upgrade() else { return };
         completing.borrow_mut().take();
         window.set_queue_running(false);
@@ -581,7 +665,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(()) if succeeded => window.set_queue_notice("".into()),
                 Ok(()) => {
                     queue.paused = true;
-                    window.set_queue_notice(i18n::t("queue.job_failed", &[]).into());
+                    window.set_queue_notice(i18n::t(if cancelled { "queue.cancelled" } else { "queue.job_failed" }, &[]).into());
                 }
                 Err(error) => {
                     queue.paused = true;
@@ -596,7 +680,8 @@ fn main() -> Result<(), slint::PlatformError> {
         drop(state);
         // A finished job may have registered or unregistered an instance, so
         // refresh now rather than waiting for the next timed tick.
-        if recorded { completion_run(None, true); }
+        if recorded && window.get_light_busy() { window.set_refresh_pending(true); }
+        else if recorded { completion_run(None, true); }
     });
     let resume_state = Rc::clone(&pending);
     let resume_data = data.clone();
@@ -605,7 +690,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_resume_queue(move || {
         let Some(window) = resume_ui.upgrade() else { return };
         let mut state = resume_state.borrow_mut();
-        let Ok(queue) = state.as_mut() else { return };
+        if state.is_err() { *state = queue::Queue::open(&resume_data); }
+        let queue = match state.as_mut() {
+            Ok(queue) => queue,
+            Err(error) => { window.set_queue_notice(i18n::notice(error).into()); return; }
+        };
         match journal::recorded(&resume_data).and_then(|rows| queue.discard_dispatched(&rows)) {
             Ok(()) => {
                 queue.paused = false;
@@ -645,7 +734,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = scheduler_ui.clone();
         Rc::new(move || {
             let Some(window) = ui.upgrade() else { return };
-            if window.get_busy() || in_flight.borrow().is_some() { return; }
+            if window.get_busy() || window.get_hermes_busy() || in_flight.borrow().is_some() { return; }
             let state = pending.borrow();
             let Ok(queue) = state.as_ref() else { return };
             if queue.paused { return; }
@@ -662,7 +751,16 @@ fn main() -> Result<(), slint::PlatformError> {
     // Run once at startup so a restored queue resumes without a timer.
     *next_queue.borrow_mut() = Some(Rc::clone(&schedule_queue));
     let queue_wakeup = Rc::clone(&schedule_queue);
-    ui.on_queue_wakeup(move || queue_wakeup());
+    let wake_ui = ui.as_weak();
+    ui.on_queue_wakeup(move || {
+        let Some(window) = wake_ui.upgrade() else { return };
+        if !window.get_busy() && window.get_refresh_pending() {
+            window.set_refresh_pending(false);
+            window.invoke_refresh();
+        } else {
+            queue_wakeup();
+        }
+    });
     schedule_queue();
     let refresh_ui = ui.as_weak();
     ui.on_return_to_instances(move || {
@@ -844,7 +942,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let profile = match inputs {
             Some(Ok(profile)) => Some(profile),
             Some(Err(error)) => {
-                window.set_proxy_notice(error.into());
+                window.set_proxy_source(error.as_str().into());
+                window.set_proxy_notice(i18n::notice(&error).into());
                 return;
             }
             None => None,
@@ -882,7 +981,9 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_proxy_busy(false);
-                window.set_proxy_notice(i18n::notice(&result.unwrap_or_else(|error| error)).into());
+                let source = result.unwrap_or_else(|error| error);
+                window.set_proxy_source(source.as_str().into());
+                window.set_proxy_notice(i18n::notice(&source).into());
             });
         });
     });
@@ -894,7 +995,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_distro_systems(slint::ModelRc::new(VecModel::from(Vec::<SystemRow>::new())));
     ui.on_probe_system(move |name| {
         let Some(window) = probe_ui.upgrade() else { return };
-        if window.get_busy() { return; }
+        if !can_run_light(&window, &name) { return; }
+        window.set_light_busy(true);
         let target = name.to_string();
         let state = Arc::clone(&systems_state);
         let reply = probe_ui.clone();
@@ -913,7 +1015,8 @@ fn main() -> Result<(), slint::PlatformError> {
             let result = wsl_core::probe_system(&target);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
-                window.set_busy(false);
+                window.set_light_busy(false);
+                window.set_busy(window.get_management_active());
                 match result {
                     Ok(info) => {
                         let mut list = state.lock().unwrap();
@@ -973,7 +1076,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_busy(false);
                 let success = result.is_ok();
-                window.set_advanced_notice(i18n::notice(&result.unwrap_or_else(|error| error)).into());
+                let source = result.unwrap_or_else(|error| error);
+                window.set_advanced_source(source.as_str().into());
+                window.set_advanced_notice(i18n::notice(&source).into());
                 if success {
                     after(&window);
                     window.invoke_refresh();
@@ -1060,7 +1165,8 @@ fn apply_refresh_result(
     action_error: Option<String>,
     fallback: Option<Vec<Distribution>>,
 ) {
-    window.set_busy(false);
+    window.set_light_busy(false);
+    window.set_busy(window.get_management_active());
     let mut issue = action_error;
     match result {
         Ok(list) => { *rows.lock().unwrap() = list; }
@@ -1202,6 +1308,7 @@ fn task_status<T>(result: &Result<T, String>) -> &'static str {
     match result {
         Ok(_) => "已完成",
         Err(error) if error.starts_with("任务已取消") => "已取消",
+        Err(error) if error.starts_with("已请求停止") => "待核对",
         Err(error) if error.contains("超时") || error.contains("无法确认") || error.contains("无法核对 WSL 版本")
             || error.starts_with("导入未完成") => "待核对",
         Err(_) => "未完成",
@@ -1406,13 +1513,38 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn can_run_light(window: &Dashboard, target: &str) -> bool {
+    if window.get_hermes_busy() && target.eq_ignore_ascii_case(wsl_core::hermes::DISTRO) { return false; }
+    if !window.get_busy() { return true; }
+    window.get_management_active() && !window.get_light_busy()
+        && matches!(window.get_active_kind(), 3 | 5 | 6 | 8 | 11 | 12 | 13 | 14)
+        && (target.is_empty() || (!target.eq_ignore_ascii_case(&window.get_active_source())
+            && !target.eq_ignore_ascii_case(&window.get_active_target())))
+}
+
+fn resource_input(text: &str, key: &str) -> String {
+    let Some(value) = text.lines().find_map(|line| line.split_once('=')
+        .filter(|(k, _)| *k == key).map(|(_, v)| v.trim().to_ascii_uppercase())) else { return String::new() };
+    let number = if key == "processors" { value.as_str() } else if let Some(mb) = value.strip_suffix("MB") {
+        return mb.parse::<u32>().ok().filter(|v| v % 1024 == 0).map(|v| (v / 1024).to_string()).unwrap_or_default();
+    } else { value.strip_suffix("GB").unwrap_or(&value) };
+    number.parse::<u32>().map(|n| n.to_string()).unwrap_or_default()
+}
+
+fn selected_index(names: &[SharedString], selected: &str) -> i32 {
+    names.iter().position(|name| name.as_str() == selected).map_or(-1, |index| index as i32)
+}
+
 fn show_rows(ui: &Dashboard, all: &[Distribution]) {
     let names: Vec<slint::SharedString> = all.iter().map(|row| row.name.as_str().into()).collect();
     let selected = ui.get_management_name();
-    let index = names.iter().position(|name| *name == selected).or_else(|| (!names.is_empty()).then_some(0));
-    ui.set_management_names(slint::ModelRc::new(VecModel::from(names.clone())));
-    ui.set_management_index(index.map_or(-1, |index| index as i32));
-    ui.set_management_name(index.map(|index| names[index].clone()).unwrap_or_default());
+    let model = ui.get_management_names();
+    if model.row_count() != names.len() || names.iter().enumerate().any(|(i, name)| model.row_data(i).as_ref() != Some(name)) {
+        let index = selected_index(&names, &selected);
+        ui.set_management_names(slint::ModelRc::new(VecModel::from(names)));
+        ui.set_management_index(index);
+        ui.set_management_name(if index >= 0 { selected } else { SharedString::default() });
+    }
     let query = ui.get_query().trim().to_lowercase();
     let systems = ui.get_distro_systems();
     let lookup = |name: &str| -> Option<(String, String)> {
@@ -1444,11 +1576,7 @@ fn show_rows(ui: &Dashboard, all: &[Distribution]) {
             os_id: icon_id.clone().into(),
             os_pretty: pretty.into(),
             os_known: !os_id.is_empty(),
-            storage_path: item.base_path.as_deref().map_or_else(String::new, |path| {
-                if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { return format!(r"\\{unc}"); }
-                path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
-                    .unwrap_or(path).to_owned()
-            }).into(),
+            storage_path: item.base_path.as_deref().map_or_else(String::new, wsl_core::display_windows_path).into(),
             disk_size: item.vhdx_bytes.map(human_bytes).unwrap_or_default().into(),
         }
     }).collect();
@@ -1504,10 +1632,17 @@ fn writable_data_dir() -> (PathBuf, bool) {
     }) {
         return (folder, false);
     }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let folder = local.join("WSL-Desktop");
+        if writable(&folder) && fs::create_dir_all(folder.join("logs")).is_ok() {
+            return (folder, false);
+        }
+    }
     let temporary = std::env::temp_dir().join("WSL-Desktop");
-    if writable(&temporary) {
+    if writable(&temporary) && fs::create_dir_all(temporary.join("logs")).is_ok() {
         (temporary, true)
     } else {
+        let _ = fs::create_dir_all(std::env::temp_dir().join("logs"));
         (std::env::temp_dir(), true)
     }
 }
@@ -1607,7 +1742,7 @@ fn find_own_window() -> Option<*mut core::ffi::c_void> {
         fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
         fn GetTopWindow(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GetWindow(hwnd: *mut core::ffi::c_void, command: u32) -> *mut core::ffi::c_void;
-        fn GetWindowTextLengthW(hwnd: *mut core::ffi::c_void) -> i32;
+        fn GetWindowTextW(hwnd: *mut core::ffi::c_void, text: *mut u16, count: i32) -> i32;
     }
     const GW_OWNER: u32 = 4;
     let me = std::process::id();
@@ -1616,9 +1751,10 @@ fn find_own_window() -> Option<*mut core::ffi::c_void> {
         while !current.is_null() {
             let mut owner = 0u32;
             GetWindowThreadProcessId(current, &mut owner);
-            // A visible, unowned window in this process is the Slint main window.
+            let mut title = [0u16; 64];
             if owner == me && IsWindowVisible(current) != 0
-                && GetWindow(current, GW_OWNER).is_null() && GetWindowTextLengthW(current) > 0
+                && GetWindow(current, GW_OWNER).is_null() && GetWindowTextW(current, title.as_mut_ptr(), 64) > 0
+                && title.iter().copied().take_while(|c| *c != 0).eq("WSL Desktop".encode_utf16())
             {
                 return Some(current);
             }
@@ -1689,6 +1825,24 @@ fn append_log(folder: &Path, status: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_survives_reordering_and_clears_on_removal() {
+        let names = ["Ubuntu".into(), "Debian".into()];
+        assert_eq!(selected_index(&names, ""), -1);
+        assert_eq!(selected_index(&names, "Debian"), 1);
+        assert_eq!(selected_index(&names[..1], "Debian"), -1);
+        assert_eq!(selected_index(&names[1..], "Debian"), 0);
+    }
+
+    #[test]
+    fn resource_fields_use_whole_gib_only() {
+        let config = "config\nprocessors=8\nmemory=4096MB\nswap=0GB";
+        assert_eq!(resource_input(config, "processors"), "8");
+        assert_eq!(resource_input(config, "memory"), "4");
+        assert_eq!(resource_input(config, "swap"), "0");
+        assert_eq!(resource_input("memory=1536MB", "memory"), "");
+    }
 
     #[test]
     fn mcp_config_omits_lifecycle_without_a_distro() {

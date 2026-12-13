@@ -110,7 +110,10 @@ fn system_program(name: &str) -> PathBuf {
 }
 
 fn decode(bytes: &[u8]) -> String {
-    let utf16 = bytes.starts_with(&[255, 254]) || looks_utf16(bytes);
+    decode_as(bytes, bytes.starts_with(&[255, 254]) || looks_utf16(bytes))
+}
+
+fn decode_as(bytes: &[u8], utf16: bool) -> String {
     if utf16 {
         let bytes = bytes.strip_prefix(&[255, 254]).unwrap_or(bytes);
         return String::from_utf16_lossy(&utf16_units(bytes));
@@ -148,6 +151,23 @@ fn stream_encoding(bytes: &[u8], eof: bool) -> Option<bool> {
     // Wait for one more byte when CR/LF could be half of a wide code unit.
     (text.is_ok() && bytes.iter().take(bytes.len().saturating_sub(1))
         .any(|byte| matches!(byte, b'\r' | b'\n'))).then_some(false)
+}
+
+fn read_tail(mut pipe: impl Read) -> String {
+    let mut bytes = Vec::new();
+    let mut encoding = None;
+    let mut block = [0; 4096];
+    loop {
+        match pipe.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&block[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        encoding = encoding.or_else(|| stream_encoding(&bytes, false));
+        if let Some(wide) = encoding { trim_stream_tail(&mut bytes, wide); }
+    }
+    decode_as(&bytes, encoding.or_else(|| stream_encoding(&bytes, true)).unwrap_or(false))
 }
 
 fn trim_stream_tail(bytes: &mut Vec<u8>, utf16: bool) {
@@ -257,19 +277,9 @@ fn run_wsl_streaming_inner(
         }
         let utf16 = encoding.or_else(|| stream_encoding(&fragment, true)).unwrap_or(false);
         for line in stream_fragments(&mut fragment, utf16, true) { let _ = line_sender.send(line); }
-        all
+        decode_as(&all, utf16)
     });
-    let stderr = thread::spawn(move || {
-        let mut pipe = stderr_pipe;
-        let mut data = Vec::new();
-        let mut buffer = [0; 4096];
-        while let Ok(size) = std::io::Read::read(&mut pipe, &mut buffer) {
-            if size == 0 { break; }
-            data.extend_from_slice(&buffer[..size]);
-            if data.len() > 131_072 { let remove = (data.len() - 131_072) & !1; data.drain(..remove); }
-        }
-        data
-    });
+    let stderr = thread::spawn(move || read_tail(stderr_pipe));
 
     let started = Instant::now();
     loop {
@@ -279,12 +289,12 @@ fn run_wsl_streaming_inner(
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = decode(&stdout.join().unwrap_or_default());
+                let out = stdout.join().unwrap_or_default();
                 // Joining the reader first ensures its final fragments are queued.
                 while let Ok(line) = line_receiver.try_recv() {
                     on_line(&line);
                 }
-                let err = decode(&stderr.join().unwrap_or_default());
+                let err = stderr.join().unwrap_or_default();
                 if status.success() { return Ok(out); }
                 let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
                 if detail.contains("/E_ACCESSDENIED") {
@@ -377,8 +387,8 @@ fn find_percent(line: &str) -> Option<u8> {
 fn find_transfer_bytes(line: &str) -> Option<u64> {
     let lower = line.to_ascii_lowercase();
     for (position, _) in lower.char_indices() {
-        for unit in ["gb", "mb", "kb"] {
-        if lower[position..].starts_with(unit) && lower[position + 2..].chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
+        for unit in ["gb", "mb", "kb", "gib", "mib", "kib"] {
+        if lower[position..].starts_with(unit) && lower[position + unit.len()..].chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
             // Take the number immediately before the unit, allowing the spaces
             // that `wsl --install` puts between the number and the unit.
             let prefix = lower[..position].trim_end();
@@ -393,8 +403,8 @@ fn find_transfer_bytes(line: &str) -> Option<u64> {
             if number.is_empty() { continue; }
             let Ok(value) = number.parse::<f64>() else { continue };
             let multiplier = match unit {
-                "gb" => 1024.0 * 1024.0 * 1024.0,
-                "mb" => 1024.0 * 1024.0,
+                "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+                "mb" | "mib" => 1024.0 * 1024.0,
                 _ => 1024.0,
             };
             return Some((value * multiplier) as u64);
@@ -422,6 +432,11 @@ fn background_wsl(args: &[&str]) -> Command {
 }
 
 fn run_wsl_for(args: &[&str], timeout: Duration) -> Result<String, String> {
+    run_wsl_tracked(args, timeout, &mut false)
+}
+
+// A stopped client does not guarantee that the WSL service stopped importing.
+fn run_wsl_tracked(args: &[&str], timeout: Duration, interrupted: &mut bool) -> Result<String, String> {
     let mut child = ManagedChild::spawn(&mut background_wsl(args)).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 "未找到 wsl.exe。请在 Windows 终端运行 wsl --status 检查 WSL 安装情况。".into()
@@ -429,26 +444,16 @@ fn run_wsl_for(args: &[&str], timeout: Duration) -> Result<String, String> {
                 format!("无法启动 wsl.exe：{error}")
             }
         })?;
-    let collect = |mut pipe: Box<dyn Read + Send>| {
-        thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            let mut data = Vec::new();
-            while let Ok(n) = pipe.read(&mut buffer) {
-                if n == 0 { break; }
-                let remaining = (128usize * 1024).saturating_sub(data.len());
-                data.extend_from_slice(&buffer[..n.min(remaining)]);
-            }
-            data
-        })
-    };
-    let stdout = collect(Box::new(child.take_stdout().unwrap()));
-    let stderr = collect(Box::new(child.take_stderr().unwrap()));
+    let out_pipe = child.take_stdout().unwrap();
+    let err_pipe = child.take_stderr().unwrap();
+    let stdout = thread::spawn(move || read_tail(out_pipe));
+    let stderr = thread::spawn(move || read_tail(err_pipe));
     let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = decode(&stdout.join().unwrap_or_default());
-                let err = decode(&stderr.join().unwrap_or_default());
+                let out = stdout.join().unwrap_or_default();
+                let err = stderr.join().unwrap_or_default();
                 if status.success() { return Ok(out); }
                 let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
                 if detail.contains("/E_ACCESSDENIED") {
@@ -467,7 +472,10 @@ fn run_wsl_for(args: &[&str], timeout: Duration) -> Result<String, String> {
             }
             Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(40)),
             result => {
+                *interrupted = true;
                 child.stop();
+                let _ = stdout.join();
+                let _ = stderr.join();
                 return Err(match result {
                     Err(e) => format!("无法读取 WSL 命令状态：{e}"),
                     _ => "等待 WSL 响应超时。".into(),
@@ -521,8 +529,18 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
     }
     fn string(key: &Key, name: &str) -> Option<String> {
         let (kind, bytes) = value(key, name)?;
-        if kind != REG_SZ || bytes.len() % 2 != 0 { return None; }
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || bytes.len() % 2 != 0 { return None; }
         let units: Vec<u16> = utf16_units(&bytes).into_iter().take_while(|&c| c != 0).collect();
+        if kind == REG_EXPAND_SZ {
+            use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+            let source: Vec<_> = units.into_iter().chain([0]).collect();
+            let size = unsafe { ExpandEnvironmentStringsW(source.as_ptr(), null_mut(), 0) };
+            if size == 0 || size > 524288 { return None; }
+            let mut dest = vec![0; size as usize];
+            let used = unsafe { ExpandEnvironmentStringsW(source.as_ptr(), dest.as_mut_ptr(), size) };
+            if used == 0 || used > size { return None; }
+            return String::from_utf16(&dest[..used as usize - 1]).ok();
+        }
         String::from_utf16(&units).ok()
     }
     let root = match open(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") {
@@ -796,6 +814,12 @@ pub fn act(name: &str, action: Action) -> Result<(), String> {
     Ok(())
 }
 
+pub fn display_windows_path(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") { return format!(r"\\{unc}"); }
+    path.strip_prefix(r"\\?\").filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path).to_owned()
+}
+
 fn valid_instance_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-')
         && !name.contains(['\\', '/', '\0', '\r', '\n']) && !matches!(name, "." | "..")
@@ -804,7 +828,7 @@ fn valid_instance_name(name: &str) -> bool {
 /// Probe `/etc/os-release` inside a distribution. WSL auto-starts stopped
 /// distributions for the probe.
 pub fn probe_system(name: &str) -> Result<DistroSystem, String> {
-    if name.is_empty() || name.contains(['\\', '/', '\0', '\r', '\n']) || matches!(name, "." | "..") {
+    if !valid_instance_name(name) {
         return Err("发行版名称无法用于探测。".into());
     }
     let raw = run_wsl(&[
@@ -864,6 +888,19 @@ fn unquote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserves_output_tail_and_transfer_units() {
+        let text = "测".repeat(50000) + "末尾";
+        assert!(read_tail(text.as_bytes()).ends_with("末尾"));
+        assert!(!read_tail(text.as_bytes()).contains('�'));
+        let wide: Vec<_> = ("\u{feff}".to_owned() + &text).encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(read_tail(&wide[..]).ends_with("末尾"));
+        assert_eq!(find_transfer_bytes("1.5 GiB"), Some(1610612736));
+        assert_eq!(find_transfer_bytes("2 MiB"), Some(2097152));
+        assert_eq!(find_transfer_bytes("4 KiB"), Some(4096));
+        assert!(probe_system("--help").is_err());
+    }
+
     #[test]
     fn decodes_wsl_output() {
         let utf16: Vec<_> = "Ubuntu\r\n我的发行版\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();

@@ -23,14 +23,31 @@ pub struct Profile {
 
 impl Profile {
     pub fn hermes_proxy(&self) -> Result<Option<String>, String> {
-        if self.mode != 2 { return Ok(None); }
-        let mut address = Url::parse(&self.address).map_err(|_| "Hermes 代理地址无效。")?;
-        if !self.username.is_empty() {
-            address.set_username(&self.username).map_err(|_| "Hermes 代理无法设置用户名。")?;
-            address.set_password(Some(&self.password)).map_err(|_| "Hermes 代理无法设置密码。")?;
+        match self.mode {
+            0 => Ok(None),
+            1 => {
+                // Resolve PAC and bypass rules for the pinned installer URL.
+                let mut cmd = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                    $ErrorActionPreference = 'Stop'
+                    $url = [Uri]'https://raw.githubusercontent.com/NousResearch/hermes-agent/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/scripts/install.sh'
+                    $proxy = [Net.WebRequest]::GetSystemWebProxy()
+                    if (!$proxy.IsBypassed($url)) {
+                        $endpoint = $proxy.GetProxy($url)
+                        if ($endpoint.UserInfo) { exit 1 }
+                        [Console]::Write(('{0}://{1}:{2}' -f $endpoint.Scheme,$endpoint.Host,$endpoint.Port))
+                    }"#]).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let mut child = wsl_core::ManagedChild::spawn(&mut cmd).map_err(|e| e.to_string())?;
+                let output = wait_bounded(&mut child, std::time::Duration::from_secs(12))?;
+                if !output.status.success() { return Err("无法解析 Windows 系统代理。".into()); }
+                let endpoint = String::from_utf8_lossy(&output.stdout);
+                if endpoint.trim().is_empty() { Ok(None) } else { proxy_endpoint(endpoint.trim()).map(Some) }
+            }
+            2 if self.username.is_empty() && self.password.is_empty() => proxy_endpoint(&self.address).map(Some),
+            _ => Err("为保护凭据，Hermes 安装不传递代理账号或密码。请使用无认证代理或直连。".into()),
         }
-        Ok(Some(address.into()))
     }
+
     pub fn from_inputs(mode: i32, address: &str, username: &str, password: &str, bypass: &str, test_url: &str) -> Result<Self, String> {
         let test_url = parse_test_url(test_url)?;
         let mut profile = Self {
@@ -382,6 +399,14 @@ fn parse_test_url(value: &str) -> Result<Url, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hermes_never_forwards_proxy_credentials() {
+        let mut profile = Profile::from_inputs(2, "http://localhost:7890", "alice", "", "", "https://example.com").unwrap();
+        assert!(profile.hermes_proxy().is_err());
+        profile.username.clear();
+        assert_eq!(profile.hermes_proxy().unwrap().as_deref(), Some("http://localhost:7890"));
+    }
 
     #[test]
     fn validates_proxy_addresses() {

@@ -28,7 +28,7 @@ pub struct TaskReporter<'a> {
 }
 
 pub(super) struct Scratch {
-    _directory: tempfile::TempDir,
+    directory: Option<tempfile::TempDir>,
     path: PathBuf,
 }
 
@@ -38,10 +38,14 @@ impl Scratch {
         let path = directory.path().join(name);
         File::create_new(&path).map_err(archive_error)?;
         (task.scratch)(&path, false)?;
-        Ok(Self { _directory: directory, path })
+        Ok(Self { directory: Some(directory), path })
     }
 
     pub fn path(&self) -> &Path { &self.path }
+
+    pub fn retain(&mut self) {
+        if let Some(directory) = self.directory.take() { let _ = directory.keep(); }
+    }
 
     pub fn handoff(&self, task: &TaskReporter<'_>) -> Result<(), String> {
         (task.scratch)(&self.path, true)
@@ -277,6 +281,21 @@ pub(super) fn ensure_space(target: &Path, needed: u64, label: &str) -> Result<()
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn interrupted_import_retains_only_its_own_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let task = TaskReporter { cancelled: &cancelled, scratch: &|_, _| Ok(()), report: &|_| {} };
+        for interrupted in [true, false] {
+            let mut stage = Scratch::new(dir.path(), "clone.tar", &task).unwrap();
+            let path = stage.path().to_owned();
+            stage.handoff(&task).unwrap();
+            if interrupted { stage.retain(); }
+            drop(stage);
+            assert_eq!(path.exists(), interrupted);
+        }
+    }
 
     #[test]
     fn disk_copy_reports_total_and_honors_cancel() {

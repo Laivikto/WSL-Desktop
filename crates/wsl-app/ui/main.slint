@@ -194,6 +194,25 @@ export component Dashboard inherits Window {
     property <bool> pending-shutdown;
     property <bool> pending-restart;
     in property <string> management-message;
+    in-out property <string> proxy-source;
+    in-out property <string> light-source;
+    in-out property <string> management-source;
+    in-out property <bool> management-failed;
+    in-out property <string> hermes-source;
+    in-out property <string> advanced-source;
+    in-out property <bool> refresh-pending;
+    in-out property <bool> light-busy;
+    in-out property <string> light-notice;
+    in-out property <string> active-source;
+    in-out property <string> active-target;
+    in-out property <int> active-kind;
+    in-out property <string> cpu-value;
+    in-out property <string> mem-value;
+    in-out property <string> swap-value;
+    function available(name: string) -> bool {
+        return !root.busy || (root.management-active && root.active-kind != 4 && !root.light-busy
+            && (name == "" || (name != root.active-source && name != root.active-target)));
+    }
     in property <bool> path-dialog-open;
     in-out property <string> archive-path;
     in-out property <string> move-path;
@@ -244,7 +263,7 @@ export component Dashboard inherits Window {
     callback inspect-task(string);
     callback remove-queued(int);
     callback resume-queue();
-    callback queue-dispatched(string, bool, bool);
+    callback queue-dispatched(string, bool, bool, bool);
     callback queue-wakeup();
     callback hermes-action(int);
     callback return-to-instances();
@@ -419,7 +438,7 @@ export component Dashboard inherits Window {
                         padding: 12px; spacing: 10px;
                         Text { text: @tr("{}「{}」会结束其中运行的进程。", root.pending-restart ? @tr("重启") : @tr("停止"), root.pending-stop); color: root.warn; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; font-size: 13px; }
                         Button { text: @tr("取消"); clicked => { root.pending-stop = ""; root.pending-restart = false; } }
-                        Button { text: root.pending-restart ? @tr("确认重启") : @tr("确认停止"); primary: true; enabled: !root.busy; clicked => { if root.pending-restart { root.restart(root.pending-stop); } else { root.stop(root.pending-stop); } root.pending-stop = ""; root.pending-restart = false; } }
+                        Button { text: root.pending-restart ? @tr("确认重启") : @tr("确认停止"); primary: true; enabled: root.available(root.pending-stop); clicked => { if root.pending-restart { root.restart(root.pending-stop); } else { root.stop(root.pending-stop); } root.pending-stop = ""; root.pending-restart = false; } }
                     }
                 }
 
@@ -471,56 +490,65 @@ export component Dashboard inherits Window {
                                         }
                                     }
 
-                                    Button {
-                                        text: row.running ? @tr("停止") : @tr("启动");
-                                        // Let the label size the button: fixed widths
-                                        // truncated "Terminal" / "Detect OS" / "Collapse".
-                                        min-width: 60px; height: 36px;
-                                        primary: row.state-known && !row.running;
-                                        enabled: row.state-known && !root.busy;
-                                        clicked => {
-                                            if row.running { root.pending-stop = row.name; root.pending-restart = false; }
-                                            else { root.start(row.name); }
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            Button {
+                                                text: row.running ? @tr("停止") : @tr("启动");
+                                                // Let the label size the button: fixed widths
+                                                // truncated "Terminal" / "Detect OS" / "Collapse".
+                                                min-width: 60px; height: 36px;
+                                                primary: row.state-known && !row.running;
+                                                enabled: row.state-known && root.available(row.name);
+                                                clicked => {
+                                                    if row.running { root.pending-stop = row.name; root.pending-restart = false; }
+                                                    else { root.start(row.name); }
+                                                }
+                                            }
+                                            Button {
+                                                text: @tr("文件"); min-width: 60px; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => {
+                                                    root.file-panel-distro = root.file-panel-distro == row.name ? "" : row.name;
+                                                    root.file-panel-path = "/";
+                                                }
+                                            }
+                                            Button {
+                                                text: @tr("终端"); min-width: 60px; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => { root.terminal(row.name); }
+                                            }
                                         }
-                                    }
-                                    Button {
-                                        text: @tr("文件"); min-width: 60px; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => {
-                                            root.file-panel-distro = root.file-panel-distro == row.name ? "" : row.name;
-                                            root.file-panel-path = "/";
-                                        }
-                                    }
-                                    Button {
-                                        text: @tr("终端"); min-width: 60px; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => { root.terminal(row.name); }
-                                    }
-                                    Button {
-                                        text: "VS Code"; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => { root.manage(10, row.name, "", "", ""); }
-                                    }
-                                    if !row.os-known : Button {
-                                        text: @tr("识别系统"); min-width: 78px; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => { root.probe-system(row.name); }
-                                    }
-                                    if row.running : Button {
-                                        text: @tr("重启"); min-width: 60px; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => { root.pending-stop = row.name; root.pending-restart = true; }
-                                    }
-                                    Button {
-                                        text: root.advanced-distro == row.name ? @tr("收起") : @tr("管理");
-                                        min-width: 60px; height: 36px;
-                                        enabled: !root.busy;
-                                        clicked => {
-                                            root.advanced-distro = root.advanced-distro == row.name ? "" : row.name;
-                                            root.unregister-confirm = "";
-                                            root.unregister-armed = false;
-                                            root.advanced-notice = "";
-                                            root.default-user-input = "";
+                                        HorizontalLayout {
+                                            spacing: 4px;
+                                            Button {
+                                                text: "VS Code"; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => { root.manage(10, row.name, "", "", ""); }
+                                            }
+                                            if !row.os-known : Button {
+                                                text: @tr("识别系统"); min-width: 78px; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => { root.probe-system(row.name); }
+                                            }
+                                            if row.running : Button {
+                                                text: @tr("重启"); min-width: 60px; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => { root.pending-stop = row.name; root.pending-restart = true; }
+                                            }
+                                            Button {
+                                                text: root.advanced-distro == row.name ? @tr("收起") : @tr("管理");
+                                                min-width: 60px; height: 36px;
+                                                enabled: root.available(row.name);
+                                                clicked => {
+                                                    root.advanced-distro = root.advanced-distro == row.name ? "" : row.name;
+                                                    root.unregister-confirm = "";
+                                                    root.unregister-armed = false;
+                                                    root.advanced-notice = "";
+                                                    root.default-user-input = "";
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -730,7 +758,7 @@ export component Dashboard inherits Window {
                     }
                     Button {
                         text: @tr("选上级…");
-                        enabled: !root.busy && !root.path-dialog-open;
+                        enabled: root.can-queue && !root.path-dialog-open;
                         clicked => { root.pick-path(5, root.install-location); }
                     }
                 }
@@ -786,6 +814,7 @@ export component Dashboard inherits Window {
             if root.page == 3 : VerticalLayout {
                 spacing: 9px;
                 if root.queue-notice != "" : Text { text: root.queue-notice; color: root.accent; wrap: word-wrap; font-size: 13px; }
+                if root.light-notice != "" : Text { text: root.light-notice; color: root.ink; wrap: word-wrap; font-size: 13px; }
                 if root.management-message != "" : HorizontalLayout {
                     spacing: 8px;
                     Text { text: root.management-message; color: root.ink; wrap: word-wrap; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
@@ -804,23 +833,36 @@ export component Dashboard inherits Window {
                         Text { text: @tr("全局资源 · 适用于所有 WSL 2 发行版"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
                             spacing: 8px;
-                            cpu := LineEdit { placeholder-text: @tr("处理器数量"); horizontal-stretch: 1; }
-                            mem := LineEdit { placeholder-text: @tr("内存 GiB"); horizontal-stretch: 1; }
-                            swap := LineEdit { placeholder-text: @tr("交换空间 GiB"); horizontal-stretch: 1; }
-                            Button { text: @tr("查看当前设置"); enabled: !root.busy; clicked => { root.manage(0, "", "", "", ""); } }
-                            Button { text: @tr("保存资源设置"); enabled: !root.busy; clicked => { root.manage(1, "", cpu.text, mem.text, swap.text); } }
+                            cpu := LineEdit { text <=> root.cpu-value; placeholder-text: @tr("处理器数量"); horizontal-stretch: 1; }
+                            mem := LineEdit { text <=> root.mem-value; placeholder-text: @tr("内存 GiB"); horizontal-stretch: 1; }
+                            swap := LineEdit { text <=> root.swap-value; placeholder-text: @tr("交换空间 GiB"); horizontal-stretch: 1; }
+                            Button { text: @tr("查看当前设置"); enabled: root.available(""); clicked => { root.manage(0, "", "", "", ""); } }
+                            Button { text: @tr("保存资源设置"); enabled: root.available(""); clicked => { root.manage(1, "", cpu.text, mem.text, swap.text); } }
                         }
                         Text { text: @tr("发行版磁盘 · 移动和扩容前请先备份"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
                             spacing: 8px;
                             ComboBox {
                                 model: root.management-names;
-                                current-index <=> root.management-index;
-                                selected(value) => { root.management-name = value; }
+                                // ComboBox resets to row zero on model changes. Only a
+                                // selected event may change the user's intended target.
+                                property <int> expected: root.management-index;
+                                function sync-selection() {
+                                    if self.current-index != self.expected { self.current-index = self.expected; }
+                                    if self.current-value != root.management-name { self.current-value = root.management-name; }
+                                }
+                                init => { self.sync-selection(); }
+                                changed expected => { self.sync-selection(); }
+                                changed current-index => { self.sync-selection(); }
+                                changed current-value => { self.sync-selection(); }
+                                selected(value) => {
+                                    root.management-index = self.current-index;
+                                    root.management-name = value;
+                                }
                                 horizontal-stretch: 1;
                             }
-                            Button { text: @tr("查看磁盘"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(2, root.management-name, "", "", ""); } }
-                            Button { text: @tr("用 VS Code 打开"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(10, root.management-name, "", "", ""); } }
+                            Button { text: @tr("查看磁盘"); enabled: root.available(root.management-name) && root.management-name != ""; clicked => { root.manage(2, root.management-name, "", "", ""); } }
+                            Button { text: @tr("用 VS Code 打开"); enabled: root.available(root.management-name) && root.management-name != ""; clicked => { root.manage(10, root.management-name, "", "", ""); } }
                         }
                         HorizontalLayout {
                             spacing: 8px;
@@ -833,7 +875,7 @@ export component Dashboard inherits Window {
                             Button { text: @tr("选 Code.exe…"); enabled: !root.busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
                             Button {
                                 text: @tr("用自定义路径打开");
-                                enabled: !root.busy && root.vscode-path != "" && root.management-name != "";
+                                enabled: root.available(root.management-name) && root.vscode-path != "" && root.management-name != "";
                                 clicked => { root.manage(15, root.management-name, root.vscode-path, "", ""); }
                             }
                         }
@@ -910,7 +952,7 @@ export component Dashboard inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px; alignment: LayoutAlignment.start;
                                     Button { text: @tr("创建专用实例"); enabled: root.can-queue && archive.text != "" && restore-to.text != ""; clicked => { root.manage(8, "", archive.text, restore-to.text, ""); } }
-                                    Button { text: @tr("检测安装状态"); enabled: !root.busy && !root.hermes-busy; clicked => { root.hermes-action(0); } }
+                                    Button { text: @tr("检测安装状态"); enabled: root.available("Hermes-Agent") && !root.hermes-busy; clicked => { root.hermes-action(0); } }
                                     Button { text: @tr("安装 Hermes"); enabled: root.can-queue && !root.hermes-busy; clicked => { root.confirm-hermes-install = true; } }
                                 }
                                 if root.confirm-hermes-install : VerticalLayout {
@@ -924,8 +966,8 @@ export component Dashboard inherits Window {
                                 }
                                 HorizontalLayout {
                                     spacing: 8px; alignment: LayoutAlignment.start;
-                                    Button { text: @tr("打开配置面板"); primary: true; enabled: !root.busy && !root.hermes-busy; clicked => { root.hermes-action(1); } }
-                                    Button { text: @tr("打开专用终端"); enabled: !root.busy && !root.hermes-busy; clicked => { root.manage(9, "", "", "", ""); } }
+                                    Button { text: @tr("打开配置面板"); primary: true; enabled: root.available("Hermes-Agent") && !root.hermes-busy; clicked => { root.hermes-action(1); } }
+                                    Button { text: @tr("打开专用终端"); enabled: root.available("Hermes-Agent") && !root.hermes-busy; clicked => { root.manage(9, "", "", "", ""); } }
                                 }
                                 if root.hermes-message != "" : Text { text: root.hermes-message; color: root.ink; wrap: word-wrap; font-size: 12px; }
                             }

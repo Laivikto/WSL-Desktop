@@ -132,6 +132,7 @@ pub fn save(data: &Path, folder: &str, retention: &str, interval: &str, max_byte
     settings.max_bytes = u64::from(max_mib) * 1024 * 1024;
     settings.level = level;
     settings.persist(data)?;
+    if let Ok(mut cached) = WRITE_SETTINGS.lock() { *cached = None; }
     let history = if copy_history && previous != settings.folder {
         Some(copy_log_history(&previous, &settings.folder))
     } else {
@@ -160,7 +161,7 @@ fn copy_log_history(from: &Path, to: &Path) -> HistoryCopy {
     for entry in entries {
         let Ok(entry) = entry else { result.failed += 1; continue };
         let name = entry.file_name();
-        if !name.to_str().is_some_and(|name| log_date(name).is_some()) { continue; }
+        if !name.to_str().is_some_and(|name| log_date(name).is_some() || audit_date(name).is_some()) { continue; }
         match entry.file_type() {
             Ok(kind) if kind.is_file() => {}
             Ok(_) => continue,
@@ -202,7 +203,10 @@ pub fn append_level(data: &Path, level: Level, message: &str) -> Result<(), Stri
     }
     let (_, _, settings) = cached.as_ref().expect("settings loaded above");
     if level > settings.level { return Ok(()); }
-    write_daily(&settings.folder, Utc::now(), settings.max_bytes, level, message)
+    let folder = settings.folder.clone();
+    let max_bytes = settings.max_bytes;
+    drop(cached);
+    write_daily(&folder, Utc::now(), max_bytes, level, message)
 }
 
 pub fn cleanup(data: &Path, force: bool) -> Result<(Settings, Option<(u64, u64)>), String> {
@@ -230,7 +234,7 @@ fn write_daily(folder: &Path, timestamp: DateTime<Utc>, max_bytes: u64, level: L
     fs::create_dir_all(folder).map_err(error_text)?;
     let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(folder.join(".wsl-desktop-log-write.lock")).map_err(error_text)?;
-    guard.lock().map_err(error_text)?;
+    guard.try_lock().map_err(error_text)?;
     // Multi-line errors used to break the one-record-per-line format, which
     // made the reader and the size accounting see phantom entries.
     let message = message.replace('\r', "").replace('\n', "\\n");
@@ -404,13 +408,16 @@ mod tests {
         fs::create_dir(&new).unwrap();
         let keep = "wsl-desktop-2026-01-02.log";
         let collision = "wsl-desktop-2026-01-03-1.log";
+        let audit = "mcp-audit-2026-01-02.jsonl";
+        fs::write(old.join(audit), "{}").unwrap();
         fs::write(old.join(keep), "保留").unwrap();
         fs::write(old.join(collision), "old").unwrap();
         fs::write(old.join("unrelated.log"), "private").unwrap();
         fs::write(new.join(collision), "new").unwrap();
         let (_, outcome) = save(data.path(), new.to_str().unwrap(), "3", "3", "8", "info", true).unwrap();
         let outcome = outcome.unwrap();
-        assert_eq!((outcome.copied, outcome.skipped, outcome.failed), (1, 1, 0));
+        assert_eq!((outcome.copied, outcome.skipped, outcome.failed), (2, 1, 0));
+        assert_eq!(fs::read_to_string(new.join(audit)).unwrap(), "{}");
         assert_eq!(fs::read_to_string(old.join(keep)).unwrap(), "保留");
         assert_eq!(fs::read_to_string(new.join(keep)).unwrap(), "保留");
         assert_eq!(fs::read_to_string(new.join(collision)).unwrap(), "new");

@@ -69,6 +69,36 @@ pub fn task_title(title: &str) -> String {
 }
 
 const MESSAGES: &[(&str, &str, &str)] = &[
+    ("为保护凭据，Hermes 安装不传递代理账号或密码。请使用无认证代理或直连。", "Hermes will not forward proxy credentials. Use a proxy without authentication or a direct connection.", "Hermes はプロキシ認証情報を転送しません。認証不要のプロキシまたは直接接続を使用してください。"),
+    ("无法解析 Windows 系统代理。", "Could not resolve the Windows proxy.", "Windows のプロキシを取得できません。"),
+    ("请输入 http://、https:// 或 socks5:// 地址。", "Enter an http://, https:// or socks5:// address.", "http://、https:// または socks5:// のアドレスを入力してください。"),
+    ("不支持此代理地址格式。", "Unsupported proxy address format.", "未対応のプロキシアドレス形式です。"),
+    ("代理地址需要明确指定端口。", "Specify the proxy port.", "プロキシのポートを指定してください。"),
+    ("代理端口须为 1–65535。", "Use a proxy port from 1 to 65535.", "プロキシポートは 1～65535 です。"),
+    ("请输入主机名或 IP，地址内不能包含用户名、密码或路径。", "Enter a host or IP without credentials or a path.", "認証情報やパスを含まないホスト名または IP を指定してください。"),
+    ("代理凭据格式无效。请填写账号，账号不可含冒号，凭据不可含控制字符。", "Enter a username without colons. Credentials cannot contain control characters.", "ユーザー名にコロンは使用できません。認証情報に制御文字は使えません。"),
+    ("代理拒绝认证。请核对账号、密码和代理的认证方式。", "Proxy authentication failed. Check credentials and authentication method.", "プロキシ認証に失敗しました。認証情報と認証方式を確認してください。"),
+    ("代理拒绝认证。请核对账号和密码。", "Check your proxy credentials.", "プロキシ認証情報を確認してください。"),
+    ("无法解析服务器或代理地址。", "Could not resolve the server or proxy.", "サーバーまたはプロキシの名前解決に失敗しました。"),
+    ("无法连接，请检查主机和端口。", "Could not connect. Check host and port.", "接続できません。ホストとポートを確認してください。"),
+    ("连接超时。", "Connection timed out.", "接続がタイムアウトしました。"),
+    ("连接测试超时，请检查网络或代理是否响应。", "Connection test timed out. Check the network and proxy.", "接続テストがタイムアウトしました。ネットワークとプロキシを確認してください。"),
+    ("HTTPS 验证失败，请检查系统证书和代理配置。", "HTTPS validation failed. Check certificates and proxy settings.", "HTTPS 検証に失敗しました。証明書とプロキシ設定を確認してください。"),
+    ("未收到有效 HTTP 响应，请检查网络和代理。", "No valid HTTP response. Check the network and proxy.", "有効な HTTP 応答がありません。ネットワークとプロキシを確認してください。"),
+    ("请输入完整的 HTTP 或 HTTPS 测试地址。", "Enter a full HTTP or HTTPS test URL.", "完全な HTTP または HTTPS テスト URL を入力してください。"),
+    ("测试地址须为 HTTP 或 HTTPS，且不能包含凭据或片段。", "Use an HTTP or HTTPS URL without credentials or fragments.", "認証情報やフラグメントのない HTTP または HTTPS URL を指定してください。"),
+    ("代理绕过名单太长。", "Proxy bypass list is too long.", "プロキシ除外リストが長すぎます。"),
+    ("绕过名单中的网段格式无效，例如 10.0.0.0/8。", "Invalid network range. Example 10.0.0.0/8.", "ネットワーク範囲が無効です。例 10.0.0.0/8。"),
+    ("绕过名单请使用域名、IP、网段或单独的 *，条目之间用逗号分隔。", "Use comma-separated domains, IPs or networks, or * alone.", "ドメイン、IP、ネットワークをカンマで区切るか、* のみを指定してください。"),
+    ("专用实例已就绪，可以安装 Hermes。", "The dedicated distribution is ready for Hermes.", "専用環境に Hermes をインストールできます。"),
+    ("还没有 Hermes 专用实例。请先使用可信的 Linux TAR 创建 Hermes-Agent。", "Create Hermes-Agent from a trusted Linux TAR first.", "信頼できる Linux TAR から Hermes-Agent を作成してください。"),
+    ("Hermes-Agent 须为 WSL 2 发行版。", "Hermes-Agent requires WSL 2.", "Hermes-Agent には WSL 2 が必要です。"),
+    ("已打开 Hermes-Agent 专用终端。", "Opened the Hermes-Agent terminal.", "Hermes-Agent ターミナルを開きました。"),
+    ("等待 Hermes 安装超时。", "Hermes installation timed out.", "Hermes のインストールがタイムアウトしました。"),
+    ("WSL 未显式设置 autoProxy，当前使用宿主环境默认值。", "autoProxy uses the host default.", "autoProxy はホストの既定値を使用します。"),
+    ("已向 VS Code 发出连接请求，WSL 扩展已安装。", "Connection requested. The VS Code WSL extension is installed.", "接続を要求しました。VS Code の WSL 拡張機能はインストール済みです。"),
+    ("已向 VS Code 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 ms-vscode-remote.remote-wsl，否则无法连接。", "Install ms-vscode-remote.remote-wsl in VS Code to connect.", "接続には VS Code で ms-vscode-remote.remote-wsl をインストールしてください。"),
+    ("无法读取 Linux 主目录。", "Could not read the Linux home directory.", "Linux ホームディレクトリを取得できません。"),
     ("已有任务正在运行，请完成后重试。", "A task is running. Try again when it finishes.", "タスクの完了後に再試行してください。"),
     ("无法连接，请检查主机和端口。", "Could not connect. Check the host and port.", "接続できません。ホストとポートを確認してください。"),
     ("连接超时。", "The connection timed out.", "接続がタイムアウトしました。"),
@@ -215,6 +245,14 @@ const MESSAGES: &[(&str, &str, &str)] = &[
 ];
 
 const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
+    ("已安装 · ", "Installed · ", "インストール済み · "),
+    ("Hermes 已安装 · ", "Hermes installed · ", "Hermes インストール済み · "),
+    ("已打开 Hermes 配置面板 · ", "Opened Hermes dashboard · ", "Hermes ダッシュボードを開きました · "),
+    ("Hermes 配置面板提前退出（", "Hermes dashboard exited early (", "Hermes ダッシュボードが終了しました（"),
+    ("等待本机 Hermes 配置面板超时。", "Hermes dashboard timed out.", "Hermes ダッシュボードがタイムアウトしました。"),
+    ("当前 WSL 配置：", "Current WSL setting: ", "現在の WSL 設定："),
+    ("已向 VS Code 发出连接请求。无法确认 WSL 扩展：", "VS Code launched. Could not verify the WSL extension: ", "VS Code を起動しました。WSL 拡張機能を確認できません："),
+    ("导入未完成。请检查 WSL 注册状态和目标目录后再重试。", "Import incomplete. Check registration and destination before retrying.", "インポート未完了です。登録状態と保存先を確認してください。"),
     ("连接成功 · ", "Connected · ", "接続成功 · "),
     ("目标已响应，但不支持 HEAD 探测 · ", "The server responded but does not support HEAD · ", "サーバーは応答しましたが、HEAD に対応していません · "),
     ("Hermes 安装未完成。安装日志位于该实例当前用户的 ~/.hermes/logs/install.log。", "Hermes installation did not finish. Check ~/.hermes/logs/install.log in the distribution.", "Hermes のインストールが完了しませんでした。ディストリビューションの ~/.hermes/logs/install.log を確認してください。"),
@@ -222,7 +260,7 @@ const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
     ("归档读写失败：", "Archive read or write failed: ", "アーカイブの読み書きに失敗しました："),
     ("无法启动 WSL 流式导出：", "Could not start streaming the WSL export: ", "WSL エクスポートのストリーミングを開始できません："),
     ("WSL 流式导出失败。", "Streaming the WSL export failed. ", "WSL エクスポートのストリーミングに失敗しました。"),
-    ("无法提交备份，请确认目标为支持硬链接的磁盘且文件不存在。", "Could not save the backup. Check that the destination supports hard links and the target file does not exist. ", "バックアップを保存できません。保存先がハードリンクに対応し、対象ファイルが存在しないことを確認してください。"),
+    ("无法提交备份，请确认目标文件不存在：", "Could not save backup. Check that the file does not exist: ", "バックアップを保存できません。ファイルが存在しないことを確認してください："),
     ("无法启动 wsl.exe：", "Could not start wsl.exe: ", "wsl.exe を起動できません："),
     ("无法读取 WSL 命令状态：", "Could not read the WSL command status: ", "WSL コマンドの状態を取得できません："),
     ("WSL 命令失败（", "WSL command failed (", "WSL コマンドが失敗しました（"),
@@ -270,6 +308,37 @@ pub fn notice(message: &str) -> String {
 /// Translate application text while leaving the underlying diagnostic intact.
 fn render_notice(language: u8, message: &str) -> String {
     if language == 0 { return message.to_owned(); }
+    let ja = language == 2;
+    if let Some(path) = message.strip_suffix(" · 当前使用 WSL 默认资源设置。") {
+        return format!("{path} · {}", if ja { "WSL の既定値を使用中" } else { "Using WSL resource defaults" });
+    }
+    if message.starts_with("连接成功 · ") || message.starts_with("目标已响应，但不支持 HEAD 探测 · ") {
+        let translated = message.replace("自定义代理设置", if ja { "カスタムプロキシ設定" } else { "Custom proxy settings" })
+            .replace("自定义代理", if ja { "カスタムプロキシ" } else { "Custom proxy" })
+            .replace("按绕过名单直连", if ja { "除外リストによる直接接続" } else { "Bypassed proxy" })
+            .replace("Windows 系统设置", if ja { "Windows 設定" } else { "Windows settings" })
+            .replace("直连", if ja { "直接接続" } else { "Direct" }).replace("耗时 ", "").replace(" 秒", " s");
+        for &(zh, en, jp) in ERROR_PREFIXES {
+            if let Some(rest) = translated.strip_prefix(zh) { return format!("{}{rest}", if ja { jp } else { en }); }
+        }
+    }
+    if message.starts_with("注册目录：") || message.starts_with("SSH 服务 ") || message.starts_with("资源设置已保存") || message.starts_with("WSL 自动代理设置已保存") {
+        let mut output = message.to_owned();
+        for (zh, en, jp) in [
+            ("注册目录：", "Registered directory: ", "登録先："), ("VHDX 文件长度：", "VHDX size: ", "VHDX サイズ："),
+            ("Linux 根文件系统：总容量 ", "Linux root filesystem: total ", "Linux ルート：合計 "),
+            (" · 已用 ", " · Used ", " · 使用済み "), (" · 可用 ", " · Available ", " · 空き "),
+            ("Linux 磁盘用量暂不可用：", "Linux usage unavailable: ", "Linux 使用量を取得できません："),
+            ("SSH 服务 ", "SSH service ", "SSH サービス "), ("；SSH 套接字正在监听", " · SSH socket listening", " · SSH ソケット待受中"),
+            ("发行版内地址 ", "Distribution addresses ", "ディストリビューションのアドレス "),
+            ("只监听回环地址，发行版外的客户端无法连接。请检查 SSH 套接字或服务的监听设置。", "Loopback only. Check SSH socket or service bindings.", "ループバックのみです。SSH ソケットまたはサービスの設定を確認してください。"),
+            ("资源设置已保存。", "Resources saved. ", "リソース設定を保存しました。"),
+            ("WSL 自动代理设置已保存。", "WSL auto proxy saved. ", "WSL 自動プロキシ設定を保存しました。"),
+            ("下次停止全部 WSL 并重新启动后生效。", "Restart all WSL instances to apply. ", "全 WSL の再起動後に適用されます。"),
+            ("原配置备份：", "Backup: ", "バックアップ："),
+        ] { output = output.replace(zh, if ja { jp } else { en }); }
+        return output;
+    }
     let (heading, detail) = message.split_once('\n').unwrap_or((message, ""));
     for &(zh, en, ja) in MESSAGES {
         if heading == zh {
@@ -392,6 +461,7 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Could not load the online catalog.\n{error}",
             "オンラインカタログを読み込めません。\n{error}",
         ),
+        "queue.cancelled" => ("任务已取消，队列已暂停。", "Task cancelled. Queue paused.", "タスクをキャンセルし、キューを一時停止しました。"),
         "queue.job_failed" => (
             "任务执行失败，队列已暂停。",
             "The task failed. The queue is paused.",
@@ -606,6 +676,12 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translates_proxy_and_backup_diagnostics() {
+        assert_eq!(render_notice(1, "连接成功 · 自定义代理 · HTTP 200 · 耗时 0.1 秒"), "Connected · Custom proxy · HTTP 200 · 0.1 s");
+        assert!(render_notice(2, "无法提交备份，请确认目标文件不存在：X").ends_with("：X"));
+    }
 
     #[test]
     fn task_results_keep_original_paths_and_names() {
