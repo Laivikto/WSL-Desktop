@@ -1,0 +1,26 @@
+name: Windows checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Slint translations
+        shell: pwsh
+        run: |
+          $ui = Get-Content -Raw -Encoding utf8 crates/wsl-app/ui/main.slint
+          $keys = [regex]::Matches($ui,'@tr\("((?:[^"\\]|\\.)*)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          foreach ($lang in 'en','ja') {
+              $po = Get-Content -Raw -Encoding utf8 "crates/wsl-app/translations/$lang/LC_MESSAGES/wsl-desktop.po"
+              $translated = [regex]::Matches($po,'(?m)^msgid "(.+)"\r?\nmsgstr ".+"') | ForEach-Object { $_.Groups[1].Value }
+              $missing = $keys | Where-Object { $_ -cnotin $translated }
+              Write-Output "$lang $($keys.Count) keys $($translated.Count) translations"
+              if ($missing) { throw "Missing $lang translations for $missing" }
+          }
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --release --locked

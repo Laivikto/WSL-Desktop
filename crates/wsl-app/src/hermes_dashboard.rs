@@ -80,8 +80,15 @@ fn ready_with_timeout(port: u16, timeout: Duration) -> bool {
     {
         return false;
     }
-    let mut response = [0; 12];
-    stream.read_exact(&mut response).is_ok() && response.starts_with(b"HTTP/1.") && (matches!(response[9], b'2' | b'3') || &response[9..12] == b"401" || &response[9..12] == b"403")
+    let mut response = [0; 13];
+    if stream.read_exact(&mut response).is_err()
+        || !matches!(&response[..9], b"HTTP/1.0 " | b"HTTP/1.1 ")
+        || !matches!(response[12], b' ' | b'\r')
+        || !response[9..12].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    matches!(response[9], b'2' | b'3') || matches!(&response[9..12], b"401" | b"403")
 }
 
 fn show(port: u16) -> Result<String, String> {
@@ -113,7 +120,7 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = thread::spawn(move || {
-            for status in ["503 Busy", "200 OK"] {
+            for status in ["503 Busy", "2xx Invalid", "401 Unauthorized", "200 OK"] {
                 let (mut client, _) = listener.accept().unwrap();
                 client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut reader = std::io::BufReader::new(&client);
@@ -123,13 +130,17 @@ mod tests {
                     assert!(reader.read_line(&mut line).unwrap() > 0);
                     if line == "\r\n" { break; }
                 }
-                write!(client, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                // Send a complete header before the probe closes after the status line.
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                client.write_all(response.as_bytes()).unwrap();
             }
         });
         // Use a generous timeout: this test runs alongside 26 others and the
         // local server thread can be scheduled late under load.
         let budget = Duration::from_secs(5);
         assert!(!ready_with_timeout(port, budget), "503 must not count as ready");
+        assert!(!ready_with_timeout(port, budget), "invalid status must not count as ready");
+        assert!(ready_with_timeout(port, budget), "401 indicates a running panel");
         assert!(ready_with_timeout(port, budget), "200 must count as ready");
         server.join().unwrap();
     }

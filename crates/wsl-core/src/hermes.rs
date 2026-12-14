@@ -13,6 +13,8 @@ fi
 exec hermes "$@"
 "#;
 
+pub const INSTALL_URL: &str = "https://raw.githubusercontent.com/NousResearch/hermes-agent/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/scripts/install.sh";
+
 const INSTALL: &str = r#"
 set -eu
 PATH="$(getconf PATH):$HOME/.local/bin:$HOME/.hermes/bin"
@@ -34,20 +36,21 @@ if command -v hermes >/dev/null 2>&1; then
 fi
 script=$(mktemp)
 trap 'rm -f -- "$script"' EXIT
-# Honour the proxy the user configured for this app; without this the download
-# ignores a working corporate proxy and fails with a bare curl error.
-unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+# Inherit WSL autoProxy unless an explicit endpoint overrides it.
 if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
+    unset all_proxy ALL_PROXY
     export https_proxy="$WSLD_HERMES_PROXY" HTTPS_PROXY="$WSLD_HERMES_PROXY"
     export http_proxy="$WSLD_HERMES_PROXY" HTTP_PROXY="$WSLD_HERMES_PROXY"
     export no_proxy="${WSLD_HERMES_BYPASS:-}" NO_PROXY="${WSLD_HERMES_BYPASS:-}"
     unset WSLD_HERMES_PROXY WSLD_HERMES_BYPASS
 fi
 # Hermes v1.0.0, immutable upstream revision and SHA-256 of scripts/install.sh.
-revision=2e0157dd930767521e3f9ed1a7f61a7b59a0576d
+installer="@INSTALL_URL@"
+revision=${installer%/scripts/install.sh}
+revision=${revision##*/}
 curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 15 --max-time 120 --output "$script" \
-    "https://raw.githubusercontent.com/NousResearch/hermes-agent/$revision/scripts/install.sh" || {
+    "$installer" || {
     printf '%s\n' 'Could not download the pinned Hermes installer.' >&2
     exit 1
 }
@@ -99,7 +102,8 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
     if proxy.is_some_and(|(address, _)| address.contains('@')) {
         return Err("Hermes 不接受带凭据的代理地址。".into());
     }
-    let install = guest(&name, INSTALL);
+    let script = INSTALL.replace("@INSTALL_URL@", INSTALL_URL);
+    let install = guest(&name, &script);
     // The install can legitimately take many minutes, so let the caller cancel
     // it instead of blocking for the full timeout with no way out.
     let timeout = Duration::from_secs(1800);

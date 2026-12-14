@@ -99,7 +99,8 @@ fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
     let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
     let path = folder.join(format!("mcp-audit-{}.jsonl", now.format("%Y-%m-%d")));
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    crate::logging::lock_writer(&file)?;
     file.write_all(&line)?;
     file.sync_data()
 }
@@ -189,6 +190,26 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_audit_entries_stay_parseable() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        std::thread::scope(|scope| {
+            for id in 0..8 {
+                scope.spawn(move || audit(folder, &json!({"sequence": id}), "test").unwrap());
+            }
+        });
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in text.lines() {
+                ids.push(serde_json::from_str::<Value>(line).unwrap()["sequence"].as_u64().unwrap());
+            }
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..8).collect::<Vec<_>>());
+    }
+
     #[test]
     fn lifecycle_requires_an_explicit_instance() {
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});

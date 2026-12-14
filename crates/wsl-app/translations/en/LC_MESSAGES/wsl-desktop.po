@@ -351,8 +351,8 @@ msgstr "Check current result"
 msgid "应用连接测试"
 msgstr "App connection test"
 
-msgid "这些设置用于连接测试。WSL 在线安装由 WSL 自身负责网络请求。"
-msgstr "These settings apply to connection tests. WSL handles its own network requests for online installations."
+msgid "Hermes 安装可使用已保存的无认证代理。选择直连时，安装会沿用 WSL 环境。WSL 在线安装使用自己的网络设置。"
+msgstr "Hermes can use a saved proxy without authentication. Direct mode inherits the WSL environment for Hermes. WSL online installs use their own network settings."
 
 msgid "代理模式"
 msgstr "Proxy mode"
@@ -441,8 +441,8 @@ msgstr "Light"
 msgid "深色"
 msgstr "Dark"
 
-msgid "跟随系统时，切换 Windows 主题后重新打开本程序即可同步"
-msgstr "When using the system theme, reopen the app after changing the Windows theme."
+msgid "跟随系统时，程序会自动同步 Windows 深浅色主题。"
+msgstr "The system theme follows changes to Windows light and dark mode automatically."
 
 msgid "MCP 客户端配置"
 msgstr "MCP client configuration"
@@ -616,3 +616,15 @@ msgstr "Standard"
 
 msgid "最高"
 msgstr "Maximum"
+
+msgid "请选择发行版"
+msgstr "Select a distribution"
+
+msgid "留空保留原设置。容量默认使用 GiB，也可填写 1536 MB。"
+msgstr "Leave fields blank to keep current settings. Sizes default to GiB. You can also enter 1536 MB."
+
+msgid "暂无发行版"
+msgstr "No distributions installed"
+
+msgid "没有匹配的发行版"
+msgstr "No matching distributions"

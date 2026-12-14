@@ -118,6 +118,8 @@ export struct CatalogRow { id: string, label: string }
 export struct SystemRow { name: string, id: string, pretty: string }
 export struct TaskRow { id: string, title: string, subject: string, status: string, detail: string, scratch: string, can-check: bool }
 
+export struct Localized { zh: string, en: string, ja: string }
+
 export component Dashboard inherits Window {
     in property <string> app-version;
     title: "WSL Desktop";
@@ -132,21 +134,26 @@ export component Dashboard inherits Window {
     in property <[SystemRow]> distro-systems;
     in property <[TaskRow]> task-records;
     in property <[string]> queued-tasks;
-    in property <string> queue-notice;
+    in property <Localized> queue-notice-text;
+    property <string> queue-notice: root.localize(root.queue-notice-text);
     in property <bool> queue-paused;
     in property <bool> queue-running;
     in property <bool> hermes-busy;
-    in property <string> hermes-message;
+    in property <Localized> hermes-message-text;
+    property <string> hermes-message: root.localize(root.hermes-message-text);
     property <bool> confirm-hermes-install;
-    in property <string> task-check-result;
+    in property <Localized> task-check-result-text;
+    property <string> task-check-result: root.localize(root.task-check-result-text);
     in property <bool> task-check-running;
     property <bool> can-queue: !root.busy || root.management-active;
     in property <string> task-history-error;
     in property <bool> catalog-busy;
-    in property <string> catalog-message: @tr("加载在线目录以查看可安装的发行版。");
+    in property <Localized> catalog-message-text;
+    property <string> catalog-message: root.catalog-message-text.zh == "" ? @tr("加载在线目录以查看可安装的发行版。") : root.localize(root.catalog-message-text);
     in property <bool> busy;
     in property <bool> dark;
-    in property <string> message: @tr("正在读取 WSL 发行版…");
+    in property <Localized> message-text;
+    property <string> message: root.message-text.zh == "" ? @tr("正在读取 WSL 发行版…") : root.localize(root.message-text);
     in property <int> language-index;
     in property <string> language-error;
     in property <string> temporary-data-path;
@@ -156,7 +163,8 @@ export component Dashboard inherits Window {
     in property <bool> log-view-busy;
     in property <bool> log-view-has-older;
     property <bool> log-view-visible;
-    in property <string> wsl-diagnostic;
+    in property <Localized> wsl-diagnostic-text;
+    property <string> wsl-diagnostic: root.localize(root.wsl-diagnostic-text);
     in property <bool> wsl-diagnostic-busy;
     in property <int> distro-count;
     in property <int> running-count;
@@ -170,10 +178,12 @@ export component Dashboard inherits Window {
     in-out property <string> log-level: "info";
     // MCP client configuration block generated from the running executable.
     in property <string> mcp-config;
-    in property <string> mcp-notice;
+    in property <Localized> mcp-notice-text;
+    property <string> mcp-notice: root.localize(root.mcp-notice-text);
     in-out property <string> mcp-distro;
     in property <string> log-summary;
-    in property <string> log-notice;
+    in property <Localized> log-notice-text;
+    property <string> log-notice: root.localize(root.log-notice-text);
     in property <bool> log-busy;
     in-out property <int> proxy-mode: 1;
     in-out property <string> proxy-address;
@@ -181,7 +191,8 @@ export component Dashboard inherits Window {
     in-out property <string> proxy-password;
     in-out property <string> proxy-bypass;
     in-out property <string> proxy-test-url: "https://www.microsoft.com/";
-    in property <string> proxy-notice;
+    in property <Localized> proxy-notice-text;
+    property <string> proxy-notice: root.localize(root.proxy-notice-text);
     in property <bool> proxy-busy;
     property <bool> pending-log-cleanup;
     in-out property <string> query;
@@ -193,25 +204,31 @@ export component Dashboard inherits Window {
     in-out property <string> vscode-path;
     property <bool> pending-shutdown;
     property <bool> pending-restart;
-    in property <string> management-message;
-    in-out property <string> proxy-source;
-    in-out property <string> light-source;
-    in-out property <string> management-source;
-    in-out property <bool> management-failed;
-    in-out property <string> hermes-source;
-    in-out property <string> advanced-source;
+    in property <Localized> management-message-text;
+    property <string> management-message: root.localize(root.management-message-text);
+    pure function localize(value: Localized) -> string {
+        return root.language-index == 1 ? value.en : root.language-index == 2 ? value.ja : value.zh;
+    }
     in-out property <bool> refresh-pending;
     in-out property <bool> light-busy;
-    in-out property <string> light-notice;
+    in-out property <Localized> light-notice-text;
+    property <string> light-notice: root.localize(root.light-notice-text);
     in-out property <string> active-source;
     in-out property <string> active-target;
     in-out property <int> active-kind;
     in-out property <string> cpu-value;
     in-out property <string> mem-value;
     in-out property <string> swap-value;
-    function available(name: string) -> bool {
-        return !root.busy || (root.management-active && root.active-kind != 4 && !root.light-busy
-            && (name == "" || (name != root.active-source && name != root.active-target)));
+    in-out property <string> disk-capacity;
+    in-out property <Localized> home-notice-text;
+    out property <string> home-notice: root.localize(root.home-notice-text);
+    in-out property <bool> home-error;
+    in-out property <bool> home-loading;
+    pure callback same-name(string, string) -> bool;
+    public pure function available(name: string) -> bool {
+        return !(root.hermes-busy && root.same-name(name, "Hermes-Agent"))
+            && (!root.busy || (root.management-active && root.active-kind != 4 && !root.light-busy
+                && (name == "" || (!root.same-name(name, root.active-source) && !root.same-name(name, root.active-target)))));
     }
     in property <bool> path-dialog-open;
     in-out property <string> archive-path;
@@ -231,7 +248,9 @@ export component Dashboard inherits Window {
     in-out property <string> advanced-distro: "";
     in-out property <string> default-user-input: "";
     in-out property <string> unregister-confirm: "";
-    in-out property <string> advanced-notice;
+    in-out property <bool> confirmation-mismatch;
+    in-out property <Localized> advanced-notice-text;
+    property <string> advanced-notice: root.localize(root.advanced-notice-text);
     in-out property <bool> unregister-armed;
 
     callback refresh();
@@ -413,7 +432,11 @@ export component Dashboard inherits Window {
             if root.page == 0 : VerticalLayout {
                 spacing: 12px;
 
-                if root.failed || root.busy || root.distros.length == 0 : Rectangle {
+                if root.home-notice != "" : Text {
+                    text: root.home-notice; wrap: word-wrap; font-size: 13px;
+                    color: root.home-error ? root.danger : root.ink;
+                }
+                if root.failed || root.home-loading || (root.distros.length == 0 && root.home-notice == "") : Rectangle {
                     border-radius: 10px;
                     background: root.failed ? (root.dark ? #3a2028 : #fff1f1) : root.card-alt;
                     border-width: 1px;
@@ -422,7 +445,7 @@ export component Dashboard inherits Window {
                         padding: 12px; spacing: 10px;
                         Image { source: root.failed ? @image-url("../assets/ui-warn.svg") : @image-url("../assets/ui-info.svg"); width: 18px; height: 18px; image-fit: contain; colorize: root.failed ? root.danger : root.muted; }
                         Text {
-                            text: root.message;
+                            text: root.failed || root.home-loading ? root.message : root.distro-count == 0 ? @tr("暂无发行版") : @tr("没有匹配的发行版");
                             color: root.failed ? root.danger : root.muted;
                             wrap: word-wrap; font-size: 12px; vertical-alignment: center;
                             horizontal-stretch: 1;
@@ -545,7 +568,7 @@ export component Dashboard inherits Window {
                                                     root.advanced-distro = root.advanced-distro == row.name ? "" : row.name;
                                                     root.unregister-confirm = "";
                                                     root.unregister-armed = false;
-                                                    root.advanced-notice = "";
+                                                    root.confirmation-mismatch = false; root.advanced-notice-text = {zh: "", en: "", ja: ""};
                                                     root.default-user-input = "";
                                                 }
                                             }
@@ -587,12 +610,12 @@ export component Dashboard inherits Window {
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             height: 32px;
-                                            text <=> root.file-panel-path;
+                                            text <=> root.file-panel-path; enabled: root.available(row.name);
                                             placeholder-text: @tr("/home/user 或 /etc/nginx");
                                             accepted => { root.open-files-at(row.name, root.file-panel-path); }
                                         }
                                         Button {
-                                            text: @tr("打开");
+                                            text: @tr("打开"); enabled: root.available(row.name);
                                             primary: true;
                                             height: 32px;
                                             clicked => { root.open-files-at(row.name, root.file-panel-path); }
@@ -614,6 +637,7 @@ export component Dashboard inherits Window {
                                                 vertical-alignment: center;
                                             }
                                             jump := TouchArea {
+                                                enabled: root.available(row.name);
                                                 mouse-cursor: pointer;
                                                 clicked => {
                                                     root.file-panel-path = p;
@@ -646,7 +670,7 @@ export component Dashboard inherits Window {
                                         Button {
                                             text: row.is-default ? @tr("已是默认发行版") : @tr("设为默认");
                                             height: 30px;
-                                            enabled: !root.busy && !row.is-default;
+                                            enabled: root.available(row.name) && !row.is-default;
                                             clicked => { root.make-default(row.name); }
                                         }
                                     }
@@ -664,12 +688,12 @@ export component Dashboard inherits Window {
                                         }
                                         Button {
                                             text: @tr("读取"); height: 30px;
-                                            enabled: !root.busy;
+                                            enabled: root.available(row.name);
                                             clicked => { root.read-default-user(row.name); }
                                         }
                                         Button {
                                             text: @tr("保存"); height: 30px;
-                                            enabled: !root.busy && root.default-user-input != "";
+                                            enabled: root.available(row.name) && root.default-user-input != "";
                                             clicked => { root.save-default-user(row.name, root.default-user-input); }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
@@ -693,7 +717,7 @@ export component Dashboard inherits Window {
                                         Button {
                                             text: root.unregister-armed ? @tr("确认注销") : @tr("注销发行版");
                                             height: 30px;
-                                            enabled: !root.busy;
+                                            enabled: root.available(row.name);
                                             clicked => {
                                                 if root.unregister-armed {
                                                     if root.unregister-confirm == row.name {
@@ -701,12 +725,12 @@ export component Dashboard inherits Window {
                                                         root.unregister-armed = false;
                                                         root.unregister-confirm = "";
                                                     } else {
-                                                        root.advanced-notice = @tr("确认名称与发行版名称不一致，已取消注销。");
+                                                        root.confirmation-mismatch = true;
                                                     }
                                                 } else {
                                                     root.unregister-armed = true;
                                                     root.unregister-confirm = "";
-                                                    root.advanced-notice = "";
+                                                    root.confirmation-mismatch = false; root.advanced-notice-text = {zh: "", en: "", ja: ""};
                                                 }
                                             }
                                         }
@@ -731,8 +755,8 @@ export component Dashboard inherits Window {
                                         }
                                     }
 
-                                    if root.advanced-notice != "" : Text {
-                                        text: root.advanced-notice;
+                                    if root.confirmation-mismatch || root.advanced-notice != "" : Text {
+                                        text: root.confirmation-mismatch ? @tr("确认名称与发行版名称不一致，已取消注销。") : root.advanced-notice;
                                         color: root.ink; font-size: 12px; wrap: word-wrap;
                                     }
                                 }
@@ -839,9 +863,11 @@ export component Dashboard inherits Window {
                             Button { text: @tr("查看当前设置"); enabled: root.available(""); clicked => { root.manage(0, "", "", "", ""); } }
                             Button { text: @tr("保存资源设置"); enabled: root.available(""); clicked => { root.manage(1, "", cpu.text, mem.text, swap.text); } }
                         }
+                        Text { text: @tr("留空保留原设置。容量默认使用 GiB，也可填写 1536 MB。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
                         Text { text: @tr("发行版磁盘 · 移动和扩容前请先备份"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
                             spacing: 8px;
+                            if root.management-name == "" : Text { text: @tr("请选择发行版"); color: root.muted; vertical-alignment: center; }
                             ComboBox {
                                 model: root.management-names;
                                 // ComboBox resets to row zero on model changes. Only a
@@ -872,7 +898,7 @@ export component Dashboard inherits Window {
                                 horizontal-stretch: 1;
                                 placeholder-text: @tr("可选：自定义 Code.exe 完整路径，留空则自动查找");
                             }
-                            Button { text: @tr("选 Code.exe…"); enabled: !root.busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
+                            Button { text: @tr("选 Code.exe…"); enabled: root.available(root.management-name) && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
                             Button {
                                 text: @tr("用自定义路径打开");
                                 enabled: root.available(root.management-name) && root.vscode-path != "" && root.management-name != "";
@@ -884,7 +910,7 @@ export component Dashboard inherits Window {
                             target := LineEdit { placeholder-text: @tr("新的磁盘目录，例如 D:\\WSL\\Ubuntu"); text <=> root.move-path; horizontal-stretch: 1; }
                             Button { text: @tr("选上级…"); enabled: root.can-queue && !root.path-dialog-open; clicked => { root.pick-path(2, root.move-path); } }
                             Button { text: root.management-active ? @tr("排队移动") : @tr("移动已停止的实例"); enabled: root.can-queue && root.management-name != "" && target.text != ""; clicked => { root.manage(3, root.management-name, target.text, "", ""); } }
-                            size := LineEdit { width: 110px; placeholder-text: @tr("新容量 GiB"); }
+                            size := LineEdit { text <=> root.disk-capacity; width: 110px; placeholder-text: @tr("新容量 GiB"); }
                             Button { text: root.management-active ? @tr("排队扩容") : @tr("扩容"); enabled: root.can-queue && root.management-name != "" && size.text != ""; clicked => { root.manage(4, root.management-name, size.text, "", ""); } }
                         }
                         Text { text: @tr("备份、还原与克隆"); color: root.ink; font-size: 15px; font-weight: 650; }
@@ -939,9 +965,9 @@ export component Dashboard inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             alignment: LayoutAlignment.start;
-                            Button { text: @tr("查询 SSH"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(7, root.management-name, "status", "", ""); } }
-                            Button { text: @tr("开启 SSH"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(7, root.management-name, "start", "", ""); } }
-                            Button { text: @tr("关闭 SSH"); enabled: !root.busy && root.management-name != ""; clicked => { root.manage(7, root.management-name, "stop", "", ""); } }
+                            Button { text: @tr("查询 SSH"); enabled: root.available(root.management-name) && root.management-name != ""; clicked => { root.manage(7, root.management-name, "status", "", ""); } }
+                            Button { text: @tr("开启 SSH"); enabled: root.available(root.management-name) && root.management-name != ""; clicked => { root.manage(7, root.management-name, "start", "", ""); } }
+                            Button { text: @tr("关闭 SSH"); enabled: root.available(root.management-name) && root.management-name != ""; clicked => { root.manage(7, root.management-name, "stop", "", ""); } }
                         }
                         Rectangle {
                             background: root.card; border-width: 1px; border-color: root.edge; border-radius: 10px;
@@ -1058,7 +1084,7 @@ export component Dashboard inherits Window {
                     VerticalLayout {
                         padding: 14px; spacing: 9px;
                         Text { text: @tr("应用连接测试"); color: root.ink; font-size: 15px; font-weight: 650; }
-                        Text { text: @tr("这些设置用于连接测试。WSL 在线安装由 WSL 自身负责网络请求。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
+                        Text { text: @tr("Hermes 安装可使用已保存的无认证代理。选择直连时，安装会沿用 WSL 环境。WSL 在线安装使用自己的网络设置。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
                         HorizontalLayout {
                             spacing: 8px;
                             Text { text: @tr("代理模式"); width: 84px; vertical-alignment: center; color: root.ink; }
@@ -1214,7 +1240,7 @@ export component Dashboard inherits Window {
                             }
                             Rectangle { horizontal-stretch: 1; }
                             Text {
-                                text: @tr("跟随系统时，切换 Windows 主题后重新打开本程序即可同步");
+                                text: @tr("跟随系统时，程序会自动同步 Windows 深浅色主题。");
                                 color: root.muted; font-size: 11px;
                                 vertical-alignment: center;
                             }

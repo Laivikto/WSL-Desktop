@@ -227,14 +227,28 @@ pub fn cleanup(data: &Path, force: bool) -> Result<(Settings, Option<(u64, u64)>
     Ok((settings, Some(result)))
 }
 
+static DAILY_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_writer(file: &File) -> std::io::Result<()> {
+    for delay in [5, 10, 20, 40, 80, 160, 320] {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    file.try_lock().map_err(Into::into)
+}
+
 /// Append one line to the daily log file, rolling to a numbered suffix when
 /// the configured size cap is reached. Files stay named by UTC date so the
 /// retention sweep still recognises them.
 fn write_daily(folder: &Path, timestamp: DateTime<Utc>, max_bytes: u64, level: Level, message: &str) -> Result<(), String> {
     fs::create_dir_all(folder).map_err(error_text)?;
+    let _writer = DAILY_WRITE.lock().unwrap_or_else(|error| error.into_inner());
     let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(folder.join(".wsl-desktop-log-write.lock")).map_err(error_text)?;
-    guard.try_lock().map_err(error_text)?;
+    lock_writer(&guard).map_err(error_text)?;
     // Multi-line errors used to break the one-record-per-line format, which
     // made the reader and the size accounting see phantom entries.
     let message = message.replace('\r', "").replace('\n', "\\n");
@@ -398,6 +412,25 @@ fn error_text(error: impl std::fmt::Display) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_daily_writes_are_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let now = chrono::Utc::now();
+        std::thread::scope(|scope| {
+            for id in 0..12 {
+                scope.spawn(move || {
+                    for seq in 0..10 {
+                        write_daily(folder, now, DEFAULT_MAX_BYTES, Level::Info, &format!("{id}-{seq}")).unwrap();
+                    }
+                });
+            }
+        });
+        let path = folder.join(format!("{PREFIX}{}.log", now.format("%Y-%m-%d")));
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().collect::<std::collections::HashSet<_>>().len(), 120);
+    }
+
     use super::*;
     #[test]
     fn history_copy_preserves_source_and_never_overwrites() {

@@ -151,7 +151,7 @@ pub fn recorded(folder: &Path) -> Result<Vec<Value>, String> {
     read(&folder.join("tasks.json"))
 }
 
-pub fn inspect_pending(folder: &Path, id: &str) -> Result<String, String> {
+pub fn inspect_pending(folder: &Path, id: &str) -> Result<i18n::Feedback, String> {
     let records = snapshot(folder)?;
     let record = records.iter().find(|row| row["id"] == id && row["status"] == INTERRUPTED)
         .ok_or_else(|| i18n::t("task.record_missing", &[]))?;
@@ -167,55 +167,55 @@ pub fn inspect_pending(folder: &Path, id: &str) -> Result<String, String> {
                         || i18n::t("task.version_unknown", &[]),
                         |v| format!("WSL {v}"),
                     );
-                    evidence.push(i18n::t("task.registered", &[("name", name), ("version", &version)]));
+                    evidence.push(i18n::Feedback::key("task.registered", &[("name", name), ("version", &version)]));
                     #[cfg(windows)]
                     if context["directory"] == true {
                         if let Ok(registered) = wsl_core::registered_only() {
                             if let Some(path) = registered.iter()
                                 .find(|row| row.name.eq_ignore_ascii_case(name)).and_then(|row| row.base_path.as_deref())
                             {
-                                evidence.push(i18n::t("task.registered_dir", &[("path", path)]));
+                                evidence.push(i18n::Feedback::key("task.registered_dir", &[("path", &wsl_core::display_windows_path(path))]));
                             }
                         }
                     }
                 }
-                None => evidence.push(i18n::t("task.not_registered", &[("name", name)])),
+                None => evidence.push(i18n::Feedback::key("task.not_registered", &[("name", name)])),
             },
-            Err(error) => evidence.push(i18n::t("task.registration_unavailable", &[("error", &error)])),
+            Err(error) => evidence.push(i18n::Feedback::key("task.registration_unavailable", &[("error", &error)])),
         }
     }
     if let Some(path) = target.filter(|path| path.is_absolute()) {
         let shown = wsl_core::display_windows_path(&path.to_string_lossy());
         match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => evidence.push(i18n::t("task.target_file",
+            Ok(metadata) if metadata.is_file() => evidence.push(i18n::Feedback::key("task.target_file",
                 &[("path", &shown), ("size", &metadata.len().to_string())])),
-            Ok(metadata) if metadata.is_dir() => evidence.push(i18n::t("task.target_dir",
+            Ok(metadata) if metadata.is_dir() => evidence.push(i18n::Feedback::key("task.target_dir",
                 &[("path", &shown)])),
-            Ok(_) => evidence.push(i18n::t("task.target_other", &[("path", &shown)])),
+            Ok(_) => evidence.push(i18n::Feedback::key("task.target_other", &[("path", &shown)])),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                evidence.push(i18n::t("task.target_missing", &[("path", &shown)]))
+                evidence.push(i18n::Feedback::key("task.target_missing", &[("path", &shown)]))
             }
-            Err(error) => evidence.push(i18n::t("task.target_unreadable",
+            Err(error) => evidence.push(i18n::Feedback::key("task.target_unreadable",
                 &[("path", &shown), ("error", &error.to_string())])),
         }
     }
     if evidence.is_empty() { return Err(i18n::t("task.old_record", &[])); }
     if let Some(notice) = record["scratch_notice"].as_str() {
-        evidence.push(notice.into());
+        evidence.push(i18n::Feedback::raw(notice));
     }
     if record["scratch"]["handed_off"] == true {
         if let Some(path) = record["scratch"]["path"].as_str() {
-            evidence.push(i18n::t("task.scratch_in_use", &[("path", path)]));
+            evidence.push(i18n::Feedback::key("task.scratch_in_use", &[("path", path)]));
         }
     }
     if context["directory"] == true {
-        evidence.push(i18n::t("task.advice_directory", &[]));
+        evidence.push(i18n::Feedback::key("task.advice_directory", &[]));
     } else if target.is_some() {
-        evidence.push(i18n::t("task.advice_backup", &[]));
+        evidence.push(i18n::Feedback::key("task.advice_backup", &[]));
     } else {
-        evidence.push(i18n::t("task.advice_disk", &[]));
+        evidence.push(i18n::Feedback::key("task.advice_disk", &[]));
     }
-    Ok(evidence.join("\n"))
+    Ok(i18n::Feedback::new(|lang| evidence.iter().map(|item| item.0[lang as usize].as_str()).collect::<Vec<_>>().join("\n")))
 }
 
 fn read(path: &Path) -> Result<Vec<Value>, String> {
@@ -258,7 +258,7 @@ mod tests {
         let task = Journal::begin_with_context(folder.path(), "备份", "dev", json!({"target": output})).unwrap();
         let id = snapshot(folder.path()).unwrap()[0]["id"].as_str().unwrap().to_owned();
         drop(task);
-        assert!(inspect_pending(folder.path(), &id).unwrap().contains("文件存在，7 字节"));
+        assert!(inspect_pending(folder.path(), &id).unwrap().0[0].contains("文件存在，7 字节"));
         assert_eq!(snapshot(folder.path()).unwrap()[0]["status"], INTERRUPTED);
     }
 

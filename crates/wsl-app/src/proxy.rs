@@ -30,15 +30,16 @@ impl Profile {
                 let mut cmd = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
                 cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
                     $ErrorActionPreference = 'Stop'
-                    $url = [Uri]'https://raw.githubusercontent.com/NousResearch/hermes-agent/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/scripts/install.sh'
+                    $url = [Uri]'@INSTALL_URL@'
                     $proxy = [Net.WebRequest]::GetSystemWebProxy()
                     if (!$proxy.IsBypassed($url)) {
                         $endpoint = $proxy.GetProxy($url)
-                        if ($endpoint.UserInfo) { exit 1 }
+                        if ($endpoint.UserInfo) { exit 2 }
                         [Console]::Write(('{0}://{1}:{2}' -f $endpoint.Scheme,$endpoint.Host,$endpoint.Port))
-                    }"#]).stdout(Stdio::piped()).stderr(Stdio::piped());
+                    }"#.replace("@INSTALL_URL@", wsl_core::hermes::INSTALL_URL).as_str()]).stdout(Stdio::piped()).stderr(Stdio::piped());
                 let mut child = wsl_core::ManagedChild::spawn(&mut cmd).map_err(|e| e.to_string())?;
                 let output = wait_bounded(&mut child, std::time::Duration::from_secs(12))?;
+                if output.status.code() == Some(2) { return Err("为保护凭据，Hermes 安装不传递代理账号或密码。请使用无认证代理或直连。".into()); }
                 if !output.status.success() { return Err("无法解析 Windows 系统代理。".into()); }
                 let endpoint = String::from_utf8_lossy(&output.stdout);
                 if endpoint.trim().is_empty() { Ok(None) } else { proxy_endpoint(endpoint.trim()).map(Some) }

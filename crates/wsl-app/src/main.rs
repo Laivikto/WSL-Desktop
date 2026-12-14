@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use i18n::Feedback;
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 use std::{
     cell::RefCell,
@@ -49,6 +50,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let ui = Dashboard::new()?;
+    ui.on_same_name(|left, right| left.eq_ignore_ascii_case(&right));
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (data, temporary_data) = writable_data_dir();
     if temporary_data {
@@ -74,19 +76,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let result = apply_language(&window, index)
             .and_then(|code| save_language(&language_file, code).map_err(|error| error.to_string()));
         window.set_language_error(result.err().unwrap_or_default().into());
-        if !window.get_proxy_busy() { window.set_proxy_notice(i18n::notice(&window.get_proxy_source()).into()); }
-        if !window.get_hermes_busy() { window.set_hermes_message(i18n::notice(&window.get_hermes_source()).into()); }
-        if !window.get_light_busy() { window.set_light_notice(i18n::notice(&window.get_light_source()).into()); }
-        if !window.get_management_active() {
-            let source = window.get_management_source();
-            let text = i18n::notice(&source);
-            window.set_management_message(if window.get_management_failed() {
-                i18n::t("manage.failed", &[("error", &text)])
-            } else { text }.into());
-        }
-        if !window.get_advanced_notice().is_empty() {
-            window.set_advanced_notice(i18n::notice(&window.get_advanced_source()).into());
-        }
         window.invoke_refresh_tasks();
         // Re-render the already-painted dynamic text: it was formatted in the
         // previous language and otherwise stays stale until something changes.
@@ -113,40 +102,13 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_dark(initial_dark);
     ui.set_theme_mode(theme_mode.as_str().into());
 
-    // The native window does not exist until the event loop runs, so retry a
-    // few times and stop as soon as the handle is found.
-    let theme_timer = slint::Timer::default();
-    let theme_ui = ui.as_weak();
-    theme_timer.start(slint::TimerMode::Repeated, Duration::from_secs(2), move || {
-        let Some(window) = theme_ui.upgrade() else { return };
-        if window.get_theme_mode() == "system" {
-            if let Some(dark) = windows_prefers_dark().filter(|dark| *dark != window.get_dark()) {
-                window.set_dark(dark);
-                apply_dark_titlebar(dark);
-            }
-        }
-    });
-    let titlebar_ui = ui.as_weak();
-    let titlebar_timer = Rc::new(RefCell::new(slint::Timer::default()));
-    let timer_handle = Rc::clone(&titlebar_timer);
-    let attempts = Rc::new(std::cell::Cell::new(0u8));
-    titlebar_timer.borrow().start(slint::TimerMode::Repeated, Duration::from_millis(150), {
-        let attempts = Rc::clone(&attempts);
-        move || {
-            let Some(window) = titlebar_ui.upgrade() else { return };
-            apply_dark_titlebar(window.get_dark());
-            let count = attempts.get() + 1;
-            attempts.set(count);
-            if find_own_window().is_some() || count >= 20 {
-                timer_handle.borrow().stop();
-            }
-        }
-    });
+    #[cfg(windows)]
+    watch_theme(ui.as_weak());
     ui.set_log_path(log_dir.to_string_lossy().as_ref().into());
     ui.set_log_folder(ui.get_log_path());
     match logging::Settings::load(&data) {
         Ok(settings) => apply_log_settings(&ui, &settings, true),
-        Err(error) => ui.set_log_notice(error.into()),
+        Err(error) => ui.set_log_notice_text(Feedback::raw(&error).into()),
     }
     match proxy::Profile::load(&data) {
         Ok(profile) => {
@@ -157,7 +119,7 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_proxy_bypass(profile.bypass.into());
             ui.set_proxy_test_url(profile.test_url.into());
         }
-        Err(error) => ui.set_proxy_notice(i18n::t("proxy.read_failed", &[("error", &error)]).into()),
+        Err(error) => ui.set_proxy_notice_text(Feedback::key("proxy.read_failed", &[("error", &error)]).into()),
     }
 
     let refresh_ui = ui.as_weak();
@@ -167,16 +129,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let run = Rc::new(move |action: Option<(String, Action)>, automatic: bool| {
         let Some(window) = refresh_ui.upgrade() else { return };
         if window.get_busy() {
+            if action.is_none() && !automatic { window.set_refresh_pending(true); }
             let Some((name, Action::OpenTerminal | Action::Start | Action::Stop | Action::Restart)) = action.as_ref() else { return };
             if !can_run_light(&window, name) { return; }
             window.set_light_busy(true);
         }
         window.set_busy(true);
         if !automatic {
+            window.set_home_loading(true);
+            window.set_home_notice_text(Localized::default());
             window.set_failed(false);
-            window.set_message(match &action {
-                Some((name, Action::Install)) => i18n::t("catalog.installing", &[("name", name)]).into(),
-                _ => i18n::notice("正在与 WSL 通信…").into(),
+            window.set_message_text(match &action {
+                Some((name, Action::Install)) => Feedback::key("catalog.installing", &[("name", name)]).into(),
+                _ => Feedback::raw("正在与 WSL 通信…").into(),
             });
         }
 
@@ -267,7 +232,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         window.set_log_view_text(i18n::t("logs.empty", &[]).into());
                         window.set_log_view_has_older(false);
                     }
-                    Err(error) => window.set_log_notice(error.into()),
+                    Err(error) => window.set_log_notice_text(Feedback::raw(&error).into()),
                 }
                 window.set_log_view_busy(false);
             });
@@ -284,11 +249,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let report = wsl_core::environment_report();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
-                let rows = report.map(|(flag, output)| {
-                    let output = output.map_or_else(|error| i18n::notice(&error), |text| text.trim().to_owned());
-                    format!("wsl {flag}\n{output}")
+                let diagnostic = Feedback::new(|lang| {
+                    report.iter().map(|(flag, output)| {
+                        let output = output.as_ref().map_or_else(|error| i18n::render_notice(lang, error), |text| text.trim().to_owned());
+                        format!("wsl {flag}\n{output}")
+                    }).collect::<Vec<_>>().join("\n\n")
                 });
-                window.set_wsl_diagnostic(rows.join("\n\n").into());
+                window.set_wsl_diagnostic_text(diagnostic.into());
                 window.set_wsl_diagnostic_busy(false);
             });
         });
@@ -302,13 +269,21 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_open_files_at(move |name, path| {
         let Some(window) = files_ui.upgrade() else { return };
         if !can_run_light(&window, &name) { return; }
-        match wsl_core::open_files_at(name.as_str(), path.as_str()) {
-            Ok(()) => {}
-            Err(error) => {
-                window.set_failed(true);
-                window.set_message(i18n::notice(&error).into());
-            }
-        }
+        window.set_light_busy(true);
+        window.set_busy(true);
+        window.set_home_error(false);
+        window.set_home_notice_text(Feedback::key("manage.working", &[]).into());
+        let reply = window.as_weak();
+        let (name, path) = (name.to_string(), path.to_string());
+        std::thread::spawn(move || {
+            let result = wsl_core::open_files_at(&name, &path);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = reply.upgrade() else { return };
+                window.set_home_error(result.is_err());
+                window.set_home_notice_text(result.err().map(|error| Feedback::raw(&error)).unwrap_or_default().into());
+                finish_light(&window, true);
+            });
+        });
     });
     let stop = Rc::clone(&run);
     ui.on_stop(move |name| stop(Some((name.to_string(), Action::Stop)), false));
@@ -356,15 +331,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = review_ui.upgrade() else { return };
         if window.get_task_check_running() { return; }
         window.set_task_check_running(true);
-        window.set_task_check_result(i18n::notice("正在核对任务结果…").into());
+        window.set_task_check_result_text(Feedback::raw("正在核对任务结果…").into());
         let data = review_data.clone();
         let reply = review_ui.clone();
         std::thread::spawn(move || {
-            let evidence = journal::inspect_pending(&data, id.as_str()).unwrap_or_else(|error| error);
+            let evidence = journal::inspect_pending(&data, id.as_str()).unwrap_or_else(|error| Feedback::raw(&error));
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = reply.upgrade() {
                     window.set_task_check_running(false);
-                    window.set_task_check_result(evidence.into());
+                    window.set_task_check_result_text(evidence.into());
                 }
             });
         });
@@ -388,7 +363,7 @@ fn main() -> Result<(), slint::PlatformError> {
         if window.get_management_can_cancel() {
             cancel_flag.store(true, Ordering::Release);
             window.set_management_can_cancel(false);
-            window.set_management_message(i18n::t("cancel.cleaning", &[]).into());
+            window.set_management_message_text(Feedback::key("cancel.cleaning", &[]).into());
         }
     });
     let pending = Rc::new(RefCell::new(queue::Queue::open(&data).and_then(|mut queue| {
@@ -397,7 +372,7 @@ fn main() -> Result<(), slint::PlatformError> {
     })));
     match &*pending.borrow() {
         Ok(queue) => update_queue_view(&ui, queue),
-        Err(error) => { ui.set_queue_paused(true); ui.set_queue_notice(i18n::notice(error).into()); }
+        Err(error) => { ui.set_queue_paused(true); ui.set_queue_notice_text(Feedback::raw(error).into()); }
     }
     // Publish the queue to the language handler now that it exists.
     *language_queue.borrow_mut() = Some(Rc::clone(&pending));
@@ -418,7 +393,7 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 "已有任务在执行，请等当前任务结束再操作。"
             };
-            window.set_queue_notice(i18n::notice(notice).into());
+            window.set_queue_notice_text(Feedback::raw(notice).into());
             return;
         }
         window.set_busy(true);
@@ -428,15 +403,15 @@ fn main() -> Result<(), slint::PlatformError> {
         window.set_active_target(if matches!(kind, 11 | 12) { first.clone() } else { "".into() });
         window.set_management_progress(-1.0);
         task_cancelled.store(false, Ordering::Release);
-        window.set_management_message(i18n::t("manage.working", &[]).into());
+        window.set_management_message_text(Feedback::key("manage.working", &[]).into());
         let reply = manage_ui.clone();
         let cancelled = Arc::clone(&task_cancelled);
         let folder = management_data.clone();
         let is_install = kind == 13;
         let is_hermes_install = kind == 14;
-        if is_hermes_install { window.set_hermes_message(i18n::t("hermes.installing", &[]).into()); }
+        if is_hermes_install { window.set_hermes_message_text(Feedback::key("hermes.installing", &[]).into()); }
         if is_install {
-            window.set_catalog_message(i18n::t("catalog.installing", &[("name", &name)]).into());
+            window.set_catalog_message_text(Feedback::key("catalog.installing", &[("name", &name)]).into());
         }
         std::thread::spawn(move || {
             let tracked = task_description(kind, name.as_str(), first.as_str(), second.as_str());
@@ -468,17 +443,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     let speed = event.bytes_per_second
                         .filter(|&speed| speed > 0)
                         .map_or(String::new(), |speed| format!(" · {}/s", human_bytes(speed)));
-                    let stage = i18n::notice(event.stage);
-                    let message = if fraction >= 0.0 {
-                        format!("{stage} · {:.0}%{speed}", fraction * 100.0)
-                    } else if event.done > 0 {
-                        i18n::t("task.processed", &[("stage", &stage), ("amount", &human_bytes(event.done)), ("speed", &speed)])
-                    } else {
-                        stage
-                    };
+                    let message = Feedback::new(|lang| {
+                        let stage = i18n::render_notice(lang, event.stage);
+                        if fraction >= 0.0 {
+                            format!("{stage} · {:.0}%{speed}", fraction * 100.0)
+                        } else if event.done > 0 {
+                            i18n::render(lang, "task.processed", &[("stage", &stage), ("amount", &human_bytes(event.done)), ("speed", &speed)])
+                        } else {
+                            stage
+                        }
+                    });
                     window.set_management_progress(fraction);
                     window.set_management_can_cancel(event.can_cancel);
-                    window.set_management_message(message.into());
+                    window.set_management_message_text(message.into());
                 });
             };
             let scratch = |path: &Path, handed_off| {
@@ -505,32 +482,30 @@ fn main() -> Result<(), slint::PlatformError> {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_busy(window.get_light_busy());
                 window.set_management_active(false);
+                window.set_active_kind(-1);
+                window.set_active_source("".into());
+                window.set_active_target("".into());
                 window.set_management_can_cancel(false);
                 window.set_management_progress(-1.0);
                 let source = match &result { Ok(text) | Err(text) => text };
-                window.set_management_source(match &journal_error {
-                    Some(error) => format!("{source}\n{error}"),
-                    None => source.clone(),
-                }.into());
-                window.set_management_failed(result.is_err() && !cancelled_by_user);
-                if is_hermes_install { window.set_hermes_source(source.as_str().into()); }
-                let message = match result {
-                    Ok(message) => i18n::notice(&message),
-                    Err(error) if cancelled_by_user => i18n::notice(&error),
-                    Err(error) => i18n::t("manage.failed", &[("error", &i18n::notice(&error))]),
+                let message = if result.is_err() && !cancelled_by_user {
+                    Feedback::error("manage.failed", source)
+                } else {
+                    Feedback::raw(source)
                 };
                 if let Some(id) = dispatch_id {
                     window.invoke_queue_dispatched(id.into(), dispatched, succeeded, cancelled_by_user);
                 }
                 if is_install {
-                    window.set_catalog_message(message.clone().into());
+                    window.set_catalog_message_text(message.clone().into());
                     if refresh_after_install { window.invoke_refresh(); }
                 }
-                if is_hermes_install { window.set_hermes_message(message.clone().into()); }
-                window.set_management_message(match journal_error {
-                    Some(error) => format!("{message}\n{error}"),
-                    None => message,
-                }.into());
+                if is_hermes_install { window.set_hermes_message_text(message.clone().into()); }
+                let mut summary = message;
+                if let Some(error) = journal_error {
+                    for text in &mut summary.0 { text.push_str(&format!("\n{error}")); }
+                }
+                window.set_management_message_text(summary.into());
                 if !window.get_busy() { window.invoke_queue_wakeup(); }
             });
         });
@@ -542,15 +517,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let submit_next = Rc::clone(&next_queue);
     let submit = Rc::new(move |request: ManagementRequest| {
         let Some(window) = submit_ui.upgrade() else { return };
-        if request.description().is_none() && matches!(request.kind, 0 | 1 | 2 | 9 | 10 | 15) {
+        if request.description().is_none() && matches!(request.kind, 0 | 1 | 2 | 7 | 9 | 10 | 15) {
             let target = if request.kind == 9 { wsl_core::hermes::DISTRO } else { request.name.as_str() };
             if !can_run_light(&window, target) {
-                window.set_light_notice(i18n::notice("已有任务正在运行，请完成后重试。").into());
+                window.set_light_notice_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
                 return;
             }
             window.set_light_busy(true);
             window.set_busy(true);
-            window.set_light_notice(i18n::t("manage.working", &[]).into());
+            window.set_light_notice_text(Feedback::key("manage.working", &[]).into());
+            if matches!(request.kind, 10 | 15) {
+                window.set_failed(false);
+                window.set_home_error(false);
+                window.set_home_notice_text(Feedback::key("manage.working", &[]).into());
+            }
             let reply = window.as_weak();
             let folder = light_data.clone();
             std::thread::spawn(move || {
@@ -560,8 +540,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let result = run_management(kind, &name, &first, &second, &third, &task, &folder);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(window) = reply.upgrade() else { return };
-                    window.set_light_busy(false);
-                    window.set_busy(window.get_management_active());
+                    let failed = result.is_err();
                     if kind == 0 {
                         if let Ok(text) = &result {
                             window.set_cpu_value(resource_input(text, "processors").into());
@@ -570,20 +549,21 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     let source = result.unwrap_or_else(|e| e);
-                    window.set_light_source(source.as_str().into());
-                    if kind == 9 { window.set_hermes_source(source.as_str().into()); }
-                    let message = i18n::notice(&source);
-                    if kind == 9 { window.set_hermes_message(message.clone().into()); }
-                    if matches!(kind, 10 | 15) { window.set_message(message.clone().into()); }
-                    window.set_light_notice(message.into());
-                    window.invoke_queue_wakeup();
+                    let message = Feedback::raw(&source);
+                    if kind == 9 { window.set_hermes_message_text(message.clone().into()); }
+                    if matches!(kind, 10 | 15) {
+                        window.set_home_error(failed);
+                        window.set_home_notice_text(message.clone().into());
+                    }
+                    window.set_light_notice_text(message.into());
+                    finish_light(&window, matches!(kind, 7 | 9 | 10 | 15));
                 });
             });
             return;
         }
         if request.description().is_none() {
             if window.get_busy() {
-                window.set_management_message(i18n::notice("已有任务正在运行，请完成后重试。").into());
+                window.set_management_message_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
             } else {
                 start_now(request, None);
             }
@@ -591,19 +571,19 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         let mut state = submit_pending.borrow_mut();
         let notice = match state.as_mut() {
-            Err(error) => error.clone(),
+            Err(error) => Feedback::raw(error),
             Ok(queue) => {
                 let result = queue.enqueue(request);
                 update_queue_view(&window, queue);
                 match result {
-                    Ok(()) if queue.paused => "已保存。到「任务中心」继续队列。".into(),
-                    Ok(()) => i18n::t("queue.added", &[("count", &queue.entries.len().to_string())]),
-                    Err(error) => error,
+                    Ok(()) if queue.paused => Feedback::raw("已保存。到「任务中心」继续队列。"),
+                    Ok(()) => Feedback::key("queue.added", &[("count", &queue.entries.len().to_string())]),
+                    Err(error) => Feedback::raw(&error),
                 }
             }
         };
         drop(state);
-        window.set_queue_notice(i18n::notice(&notice).into());
+        window.set_queue_notice_text(notice.into());
         // Kick the queue immediately; no timer is running to notice the new job.
         if let Some(next) = submit_next.borrow().as_ref() { next(); }
     });
@@ -623,10 +603,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = hermes_ui.upgrade() else { return };
         if window.get_hermes_busy() || !can_run_light(&window, wsl_core::hermes::DISTRO) { return; }
         window.set_hermes_busy(true);
-        window.set_hermes_message(if action == 0 {
-            i18n::t("hermes.checking", &[])
+        window.set_hermes_message_text(if action == 0 {
+            Feedback::key("hermes.checking", &[])
         } else {
-            i18n::t("hermes.starting_panel", &[])
+            Feedback::key("hermes.starting_panel", &[])
         }.into());
         let reply = hermes_ui.clone();
         let session = Arc::clone(&dashboard_session);
@@ -642,10 +622,10 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = reply.upgrade() {
                     window.set_hermes_busy(false);
+                    window.set_refresh_pending(true);
                     window.invoke_queue_wakeup();
                     let source = result.unwrap_or_else(|error| error);
-                    window.set_hermes_source(source.as_str().into());
-                    window.set_hermes_message(i18n::notice(&source).into());
+                    window.set_hermes_message_text(Feedback::raw(&source).into());
                 }
             });
         });
@@ -662,26 +642,29 @@ fn main() -> Result<(), slint::PlatformError> {
         let Ok(queue) = state.as_mut() else { return };
         if recorded {
             match queue.remove_id(id.as_str()) {
-                Ok(()) if succeeded => window.set_queue_notice("".into()),
+                Ok(()) if succeeded => window.set_queue_notice_text(Localized::default()),
                 Ok(()) => {
                     queue.paused = true;
-                    window.set_queue_notice(i18n::t(if cancelled { "queue.cancelled" } else { "queue.job_failed" }, &[]).into());
+                    window.set_queue_notice_text(Feedback::key(if cancelled { "queue.cancelled" } else { "queue.job_failed" }, &[]).into());
                 }
                 Err(error) => {
                     queue.paused = true;
-                    window.set_queue_notice(i18n::notice(&error).into());
+                    window.set_queue_notice_text(Feedback::raw(&error).into());
                 }
             }
         } else {
             queue.paused = true;
-            window.set_queue_notice(i18n::t("queue.cannot_start", &[]).into());
+            window.set_queue_notice_text(Feedback::key("queue.cannot_start", &[]).into());
         }
         update_queue_view(&window, queue);
         drop(state);
         // A finished job may have registered or unregistered an instance, so
         // refresh now rather than waiting for the next timed tick.
         if recorded && window.get_light_busy() { window.set_refresh_pending(true); }
-        else if recorded { completion_run(None, true); }
+        else if recorded {
+            window.set_refresh_pending(false);
+            completion_run(None, true);
+        }
     });
     let resume_state = Rc::clone(&pending);
     let resume_data = data.clone();
@@ -693,14 +676,14 @@ fn main() -> Result<(), slint::PlatformError> {
         if state.is_err() { *state = queue::Queue::open(&resume_data); }
         let queue = match state.as_mut() {
             Ok(queue) => queue,
-            Err(error) => { window.set_queue_notice(i18n::notice(error).into()); return; }
+            Err(error) => { window.set_queue_notice_text(Feedback::raw(error).into()); return; }
         };
         match journal::recorded(&resume_data).and_then(|rows| queue.discard_dispatched(&rows)) {
             Ok(()) => {
                 queue.paused = false;
-                window.set_queue_notice("".into());
+                window.set_queue_notice_text(Localized::default());
             }
-            Err(error) => window.set_queue_notice(i18n::notice(&error).into()),
+            Err(error) => window.set_queue_notice_text(Feedback::raw(&error).into()),
         }
         update_queue_view(&window, queue);
         drop(state);
@@ -720,7 +703,7 @@ fn main() -> Result<(), slint::PlatformError> {
             Ok(()) => "已移除等待任务。".into(),
             Err(error) => error,
         };
-        window.set_queue_notice(i18n::notice(&notice).into());
+        window.set_queue_notice_text(Feedback::raw(&notice).into());
         update_queue_view(&window, queue);
     });
     // The queue used to be drained by a 150 ms timer that woke an idle window
@@ -752,11 +735,12 @@ fn main() -> Result<(), slint::PlatformError> {
     *next_queue.borrow_mut() = Some(Rc::clone(&schedule_queue));
     let queue_wakeup = Rc::clone(&schedule_queue);
     let wake_ui = ui.as_weak();
+    let pending_run = Rc::clone(&run);
     ui.on_queue_wakeup(move || {
         let Some(window) = wake_ui.upgrade() else { return };
         if !window.get_busy() && window.get_refresh_pending() {
             window.set_refresh_pending(false);
-            window.invoke_refresh();
+            pending_run(None, true);
         } else {
             queue_wakeup();
         }
@@ -772,7 +756,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = catalog_ui.upgrade() else { return };
         if window.get_catalog_busy() { return; }
         window.set_catalog_busy(true);
-        window.set_catalog_message(i18n::t("catalog.reading", &[]).into());
+        window.set_catalog_message_text(Feedback::key("catalog.reading", &[]).into());
         let reply = catalog_ui.clone();
         std::thread::spawn(move || {
             let result = wsl_core::online_distributions();
@@ -782,13 +766,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 match result {
                     Ok(items) => {
                         let count = items.len().to_string();
-                        window.set_catalog_message(i18n::t("catalog.count", &[("count", &count)]).into());
+                        window.set_catalog_message_text(Feedback::key("catalog.count", &[("count", &count)]).into());
                         let rows: Vec<_> = items.into_iter().map(|(id, label)| CatalogRow {
                             id: id.into(), label: label.into(),
                         }).collect();
                         window.set_catalog(slint::ModelRc::new(VecModel::from(rows)));
                     }
-                    Err(error) => window.set_catalog_message(i18n::t("catalog.failed", &[("error", &i18n::notice(&error))]).into()),
+                    Err(error) => window.set_catalog_message_text(Feedback::error("catalog.failed", &error).into()),
                 }
                 window.invoke_queue_wakeup();
             });
@@ -809,7 +793,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let was_attended = Rc::new(std::cell::Cell::new(true));
     automatic_refresh.start(slint::TimerMode::Repeated, Duration::from_secs(5), move || {
         let Some(window) = automatic_ui.upgrade() else { return };
-        let attended = window_is_attended();
+        let attended = window_is_attended(&window);
         // Coming back to the foreground should not wait out the idle interval.
         if attended && !was_attended.get() {
             *last_automatic.borrow_mut() = std::time::Instant::now().checked_sub(ATTENDED_INTERVAL).unwrap_or_else(std::time::Instant::now);
@@ -836,10 +820,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let normalised = if matches!(mode.as_str(), "dark" | "light") { mode.as_str() } else { "system" };
         window.set_dark(dark);
         window.set_theme_mode(normalised.into());
-        apply_dark_titlebar(dark);
+        apply_dark_titlebar(&window, dark);
         if let Err(error) = fs::write(&set_theme_prefs, format!("theme = {normalised}\n")) {
             window.set_failed(true);
-            window.set_message(i18n::t("theme.save_failed", &[("error", &error.to_string())]).into());
+            window.set_message_text(Feedback::key("theme.save_failed", &[("error", &error.to_string())]).into());
         }
     });
 
@@ -858,8 +842,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_copy_mcp_config(move |text| {
         let Some(window) = mcp_distro_ui.upgrade() else { return };
         match copy_to_clipboard(text.as_str()) {
-            Ok(()) => window.set_mcp_notice(i18n::t("mcp.copied", &[]).into()),
-            Err(error) => window.set_mcp_notice(i18n::t("mcp.copy_failed", &[("error", &error)]).into()),
+            Ok(()) => window.set_mcp_notice_text(Feedback::key("mcp.copied", &[]).into()),
+            Err(error) => window.set_mcp_notice_text(Feedback::key("mcp.copy_failed", &[("error", &error)]).into()),
         }
     });
     let distro_changed_ui = ui.as_weak();
@@ -875,7 +859,7 @@ fn main() -> Result<(), slint::PlatformError> {
             std::process::Command::new(PathBuf::from(root).join("explorer.exe")).arg(&log_dir).spawn()
         });
         if let Err(error) = result {
-            window.set_log_notice(i18n::t("logs.open_failed", &[("error", &error.to_string())]).into());
+            window.set_log_notice_text(Feedback::key("logs.open_failed", &[("error", &error.to_string())]).into());
         }
     });
     let save_logs_ui = ui.as_weak();
@@ -897,16 +881,16 @@ fn main() -> Result<(), slint::PlatformError> {
                         apply_log_settings(&window, &settings, true);
                         window.set_copy_log_history(false);
                         let notice = match history {
-                            Some(count) => i18n::t("logs.history_copied", &[
+                            Some(count) => Feedback::key("logs.history_copied", &[
                                 ("copied", &count.copied.to_string()),
                                 ("skipped", &count.skipped.to_string()),
                                 ("failed", &count.failed.to_string()),
                             ]),
-                            None => i18n::t("logs.saved", &[]),
+                            None => Feedback::key("logs.saved", &[]),
                         };
-                        window.set_log_notice(notice.into());
+                        window.set_log_notice_text(notice.into());
                     }
-                    Err(error) => window.set_log_notice(i18n::notice(&error).into()),
+                    Err(error) => window.set_log_notice_text(Feedback::raw(&error).into()),
                 }
             });
         });
@@ -942,8 +926,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let profile = match inputs {
             Some(Ok(profile)) => Some(profile),
             Some(Err(error)) => {
-                window.set_proxy_source(error.as_str().into());
-                window.set_proxy_notice(i18n::notice(&error).into());
+                window.set_proxy_notice_text(Feedback::raw(&error).into());
                 return;
             }
             None => None,
@@ -958,32 +941,30 @@ fn main() -> Result<(), slint::PlatformError> {
             window.set_proxy_test_url(profile.test_url.clone().into());
         }
         window.set_proxy_busy(true);
-        window.set_proxy_notice(if kind == 1 {
-            i18n::t("proxy.checking", &[])
+        window.set_proxy_notice_text(if kind == 1 {
+            Feedback::key("proxy.checking", &[])
         } else {
-            i18n::t("proxy.reading", &[])
+            Feedback::key("proxy.reading", &[])
         }.into());
         let reply = proxy_ui.clone();
         let folder = data.clone();
         std::thread::spawn(move || {
             let result = if let Some(profile) = profile {
                 if kind == 1 {
-                    profile.probe()
+                    profile.probe().map(|text| Feedback::raw(&text))
                 } else {
-                    profile.save(&folder).map(|()| i18n::t("proxy.saved", &[]))
+                    profile.save(&folder).map(|()| Feedback::key("proxy.saved", &[]))
                 }
             } else {
                 let value = match kind { 3 => Some(true), 4 => Some(false), _ => None };
                 let cancelled = AtomicBool::new(false);
                 let report = TaskReporter { cancelled: &cancelled, report: &|_| {}, scratch: &|_, _| Ok(()) };
-                wsl_core::manage(Management::WslAutoProxy(value), &report)
+                wsl_core::manage(Management::WslAutoProxy(value), &report).map(|text| Feedback::raw(&text))
             };
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 window.set_proxy_busy(false);
-                let source = result.unwrap_or_else(|error| error);
-                window.set_proxy_source(source.as_str().into());
-                window.set_proxy_notice(i18n::notice(&source).into());
+                window.set_proxy_notice_text(result.unwrap_or_else(|error| Feedback::raw(&error)).into());
             });
         });
     });
@@ -1006,17 +987,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let was_stopped = rows_for_probe.lock().unwrap().iter()
             .any(|row| row.name.eq_ignore_ascii_case(&target) && row.running == Some(false));
         window.set_busy(true);
-        window.set_message(if was_stopped {
-            i18n::t("probe.starting", &[("target", &target)]).into()
+        window.set_home_error(false);
+        window.set_home_notice_text(if was_stopped {
+            Feedback::key("probe.starting", &[("target", &target)]).into()
         } else {
-            i18n::t("probe.reading", &[("target", &target)]).into()
+            Feedback::key("probe.reading", &[("target", &target)]).into()
         });
         std::thread::spawn(move || {
             let result = wsl_core::probe_system(&target);
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
-                window.set_light_busy(false);
-                window.set_busy(window.get_management_active());
                 match result {
                     Ok(info) => {
                         let mut list = state.lock().unwrap();
@@ -1032,19 +1012,16 @@ fn main() -> Result<(), slint::PlatformError> {
                         }).collect();
                         drop(list);
                         window.set_distro_systems(slint::ModelRc::new(VecModel::from(rows)));
-                        window.set_message(i18n::t("probe.recognized",
+                        window.set_home_notice_text(Feedback::key("probe.recognized",
                             &[("target", &target), ("name", info.pretty_name.as_str())]).into());
                         show_rows(&window, &rows_for_probe.lock().unwrap());
-                        // The probe may have started the instance; resync the
-                        // running badge so it no longer claims "stopped".
-                        if was_stopped { window.invoke_refresh(); }
                     }
                     Err(error) => {
-                        window.set_failed(true);
-                        window.set_message(i18n::t("probe.failed", &[("error", &i18n::notice(&error))]).into());
+                        window.set_home_error(true);
+                        window.set_home_notice_text(Feedback::error("probe.failed", &error).into());
                     }
                 }
-                window.invoke_queue_wakeup();
+                finish_light(&window, was_stopped);
             });
         });
     });
@@ -1053,37 +1030,34 @@ fn main() -> Result<(), slint::PlatformError> {
     // Each action runs off the UI thread and reports through `advanced-notice`.
     // The closure is `FnOnce` because it owns the captured names and is moved
     // into a one-shot worker thread.
-    fn run_advanced<F>(ui: &Dashboard, work: F)
-    where F: FnOnce() -> Result<String, String> + Send + 'static {
-        run_advanced_then(ui, work, |_| {});
+    fn run_advanced<F>(ui: &Dashboard, name: &str, work: F)
+    where F: FnOnce() -> Result<Feedback, String> + Send + 'static {
+        run_advanced_then(ui, name, work, |_| {});
     }
 
     /// Same as `run_advanced`, plus a UI-thread follow-up on success.
-    fn run_advanced_then<F, T>(ui: &Dashboard, work: F, after: T)
-    where F: FnOnce() -> Result<String, String> + Send + 'static,
+    fn run_advanced_then<F, T>(ui: &Dashboard, name: &str, work: F, after: T)
+    where F: FnOnce() -> Result<Feedback, String> + Send + 'static,
           T: FnOnce(&Dashboard) + Send + 'static {
         let Some(window) = ui.as_weak().upgrade() else { return };
-        if window.get_busy() {
-            window.set_advanced_notice(i18n::notice("已有任务正在运行，请完成后重试。").into());
+        if !can_run_light(&window, name) {
+            window.set_advanced_notice_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
             return;
         }
         window.set_busy(true);
-        window.set_advanced_notice(i18n::t("manage.working", &[]).into());
+        window.set_light_busy(true);
+        window.set_confirmation_mismatch(false);
+        window.set_advanced_notice_text(Feedback::key("manage.working", &[]).into());
         let reply = ui.as_weak();
         std::thread::spawn(move || {
             let result = work();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
-                window.set_busy(false);
                 let success = result.is_ok();
-                let source = result.unwrap_or_else(|error| error);
-                window.set_advanced_source(source.as_str().into());
-                window.set_advanced_notice(i18n::notice(&source).into());
-                if success {
-                    after(&window);
-                    window.invoke_refresh();
-                }
-                window.invoke_queue_wakeup();
+                let source = result.unwrap_or_else(|error| Feedback::raw(&error));
+                window.set_advanced_notice_text(source.into());
+                if success { after(&window); }
+                finish_light(&window, success);
             });
         });
     }
@@ -1091,9 +1065,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_make_default(move |name| {
         let Some(window) = make_default_ui.upgrade() else { return };
         let target = name.to_string();
-        run_advanced(&window, move || {
+        run_advanced(&window, &name, move || {
             wsl_core::set_default(&target)?;
-            Ok(i18n::t("distro.made_default", &[("target", &target)]))
+            Ok(Feedback::key("distro.made_default", &[("target", &target)]))
         });
     });
     let read_user_ui = ui.as_weak();
@@ -1101,7 +1075,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = read_user_ui.upgrade() else { return };
         let target = name.to_string();
         let weak = read_user_ui.clone();
-        run_advanced(&window, move || {
+        run_advanced(&window, &name, move || {
             let user = wsl_core::default_user(&target)?;
             if let Some(value) = user.clone() {
                 let _ = slint::invoke_from_event_loop(move || {
@@ -1111,8 +1085,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 });
             }
             Ok(match user {
-                Some(user) => i18n::t("user.current", &[("target", &target), ("user", &user)]),
-                None => i18n::t("user.unknown", &[("target", &target)]),
+                Some(user) => Feedback::key("user.current", &[("target", &target), ("user", &user)]),
+                None => Feedback::key("user.unknown", &[("target", &target)]),
             })
         });
     });
@@ -1121,9 +1095,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(window) = save_user_ui.upgrade() else { return };
         let target = name.to_string();
         let user = user.to_string();
-        run_advanced(&window, move || {
+        run_advanced(&window, &name, move || {
             wsl_core::set_default_user(&target, &user)?;
-            Ok(i18n::t("user.saved", &[("target", &target), ("user", user.trim())]))
+            Ok(Feedback::key("user.saved", &[("target", &target), ("user", user.trim())]))
         });
     });
     let unregister_ui = ui.as_weak();
@@ -1133,15 +1107,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let confirmation = confirmation.to_string();
         // Closing the panel matters: the removed distribution would otherwise
         // stay on screen as if it still existed.
-        run_advanced_then(&window, move || {
+        run_advanced_then(&window, &name, move || {
             wsl_core::unregister(&target, &confirmation)?;
-            Ok(i18n::t("distro.unregistered", &[("target", &target)]))
+            Ok(Feedback::key("distro.unregistered", &[("target", &target)]))
         }, |window| {
-            window.set_management_active(false);
             window.set_advanced_distro("".into());
         });
     });
     run(None, false);
+    ui.show()?;
+    apply_dark_titlebar(&ui, ui.get_dark());
     ui.run()
 }
 
@@ -1167,6 +1142,7 @@ fn apply_refresh_result(
 ) {
     window.set_light_busy(false);
     window.set_busy(window.get_management_active());
+    window.set_home_loading(false);
     let mut issue = action_error;
     match result {
         Ok(list) => { *rows.lock().unwrap() = list; }
@@ -1202,7 +1178,7 @@ fn apply_refresh_result(
     show_rows(window, &current);
     if let Some(error) = issue {
         window.set_failed(true);
-        window.set_message(i18n::notice(&error).into());
+        window.set_message_text(Feedback::raw(&error).into());
     }
 }
 
@@ -1228,11 +1204,11 @@ fn check_logs(data: PathBuf, reply: slint::Weak<Dashboard>, manual: bool) {
                 Ok((settings, summary)) => {
                     apply_log_settings(&window, &settings, false);
                     if let Some((count, bytes)) = summary.filter(|_| manual) {
-                        window.set_log_notice(i18n::t("logs.cleaned",
+                        window.set_log_notice_text(Feedback::key("logs.cleaned",
                             &[("count", &count.to_string()), ("bytes", &bytes.to_string())]).into());
                     }
                 }
-                Err(error) if manual => window.set_log_notice(error.into()),
+                Err(error) if manual => window.set_log_notice_text(Feedback::raw(&error).into()),
                 Err(_) => {}
             }
         });
@@ -1513,22 +1489,28 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+fn finish_light(window: &Dashboard, refresh: bool) {
+    window.set_light_busy(false);
+    window.set_busy(window.get_management_active());
+    if refresh { window.set_refresh_pending(true); }
+    window.invoke_queue_wakeup();
+}
+
 fn can_run_light(window: &Dashboard, target: &str) -> bool {
-    if window.get_hermes_busy() && target.eq_ignore_ascii_case(wsl_core::hermes::DISTRO) { return false; }
-    if !window.get_busy() { return true; }
-    window.get_management_active() && !window.get_light_busy()
-        && matches!(window.get_active_kind(), 3 | 5 | 6 | 8 | 11 | 12 | 13 | 14)
-        && (target.is_empty() || (!target.eq_ignore_ascii_case(&window.get_active_source())
-            && !target.eq_ignore_ascii_case(&window.get_active_target())))
+    window.invoke_available(target.into())
 }
 
 fn resource_input(text: &str, key: &str) -> String {
     let Some(value) = text.lines().find_map(|line| line.split_once('=')
         .filter(|(k, _)| *k == key).map(|(_, v)| v.trim().to_ascii_uppercase())) else { return String::new() };
-    let number = if key == "processors" { value.as_str() } else if let Some(mb) = value.strip_suffix("MB") {
-        return mb.parse::<u32>().ok().filter(|v| v % 1024 == 0).map(|v| (v / 1024).to_string()).unwrap_or_default();
-    } else { value.strip_suffix("GB").unwrap_or(&value) };
-    number.parse::<u32>().map(|n| n.to_string()).unwrap_or_default()
+    if key == "processors" {
+        return value.parse::<u32>().map(|n| n.to_string()).unwrap_or_default();
+    }
+    match wsl_core::resource_mib(&value) {
+        Some(mb) if mb % 1024 == 0 => (mb / 1024).to_string(),
+        Some(mb) => format!("{mb}MB"),
+        None => String::new(),
+    }
 }
 
 fn selected_index(names: &[SharedString], selected: &str) -> i32 {
@@ -1543,6 +1525,11 @@ fn show_rows(ui: &Dashboard, all: &[Distribution]) {
         let index = selected_index(&names, &selected);
         ui.set_management_names(slint::ModelRc::new(VecModel::from(names)));
         ui.set_management_index(index);
+        if index < 0 && !selected.is_empty() {
+            ui.set_move_path("".into());
+            ui.set_archive_path("".into());
+            ui.set_disk_capacity("".into());
+        }
         ui.set_management_name(if index >= 0 { selected } else { SharedString::default() });
     }
     let query = ui.get_query().trim().to_lowercase();
@@ -1650,9 +1637,12 @@ fn writable_data_dir() -> (PathBuf, bool) {
 /// Read whether Windows is currently using a light or dark app theme.
 /// Returns `None` when the value is missing or unreadable.
 #[cfg(windows)]
+const THEME_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+#[cfg(windows)]
 fn windows_prefers_dark() -> Option<bool> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize".encode_utf16().chain([0]).collect();
+    let key: Vec<u16> = THEME_KEY.encode_utf16().chain([0]).collect();
     let name: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
     let mut value = 0u32;
     let mut bytes = size_of::<u32>() as u32;
@@ -1713,17 +1703,48 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 fn copy_to_clipboard(_: &str) -> Result<(), String> { Err("仅支持 Windows。".into()) }
 
-/// Ask the window manager to paint a dark title bar while the app is dark.
-///
-/// Slint does not expose the Win32 handle, so this walks the process windows to
-/// find the one owned by this thread and applies DWMWA_USE_IMMERSIVE_DARK_MODE.
 #[cfg(windows)]
-fn apply_dark_titlebar(dark: bool) {
+fn watch_theme(ui: slint::Weak<Dashboard>) {
+    use windows_sys::Win32::System::Registry::{
+        RegOpenKeyExW, RegNotifyChangeKeyValue, RegCloseKey, HKEY_CURRENT_USER, KEY_NOTIFY,
+        REG_NOTIFY_CHANGE_LAST_SET,
+    };
+    std::thread::spawn(move || {
+        let path: Vec<u16> = THEME_KEY.encode_utf16().chain([0]).collect();
+        let mut key = std::ptr::null_mut();
+        // This thread owns the key and blocks until a registry value changes.
+        unsafe {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_NOTIFY, &mut key) != 0 { return; }
+            while RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, std::ptr::null_mut(), 0) == 0 {
+                if ui.upgrade_in_event_loop(|window| {
+                    if window.get_theme_mode() != "system" { return; }
+                    if let Some(dark) = windows_prefers_dark() {
+                        window.set_dark(dark);
+                        apply_dark_titlebar(&window, dark);
+                    }
+                }).is_err() { break; }
+            }
+            RegCloseKey(key);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn window_handle(ui: &Dashboard) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match ui.window().window_handle().window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn apply_dark_titlebar(ui: &Dashboard, dark: bool) {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: *mut core::ffi::c_void, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
     }
-    let Some(hwnd) = find_own_window() else { return };
+    let Some(hwnd) = window_handle(ui) else { return };
     let value: i32 = if dark { 1 } else { 0 };
     // 20 is the stable attribute id on Windows 11; 19 covers older builds.
     for attribute in [20u32, 19u32] {
@@ -1734,74 +1755,18 @@ fn apply_dark_titlebar(dark: bool) {
     }
 }
 
+#[cfg(not(windows))]
+fn apply_dark_titlebar(_: &Dashboard, _: bool) {}
+
 #[cfg(windows)]
-fn find_own_window() -> Option<*mut core::ffi::c_void> {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, process: *mut u32) -> u32;
-        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
-        fn GetTopWindow(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        fn GetWindow(hwnd: *mut core::ffi::c_void, command: u32) -> *mut core::ffi::c_void;
-        fn GetWindowTextW(hwnd: *mut core::ffi::c_void, text: *mut u16, count: i32) -> i32;
-    }
-    const GW_OWNER: u32 = 4;
-    let me = std::process::id();
-    unsafe {
-        let mut current = GetTopWindow(std::ptr::null_mut());
-        while !current.is_null() {
-            let mut owner = 0u32;
-            GetWindowThreadProcessId(current, &mut owner);
-            let mut title = [0u16; 64];
-            if owner == me && IsWindowVisible(current) != 0
-                && GetWindow(current, GW_OWNER).is_null() && GetWindowTextW(current, title.as_mut_ptr(), 64) > 0
-                && title.iter().copied().take_while(|c| *c != 0).eq("WSL Desktop".encode_utf16())
-            {
-                return Some(current);
-            }
-            current = GetWindow(current, 2 /* GW_HWNDNEXT */);
-        }
-    }
-    None
+fn window_is_attended(ui: &Dashboard) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+    let Some(hwnd) = window_handle(ui) else { return false };
+    unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 }
 }
 
 #[cfg(not(windows))]
-fn find_own_window() -> Option<*mut core::ffi::c_void> { None }
-
-/// Is this application's window the foreground window right now?
-///
-/// Used to back off the automatic refresh while the user is looking at
-/// something else, so an idle window does not keep waking WSL.
-#[cfg(windows)]
-fn window_is_foreground() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetForegroundWindow() -> *mut core::ffi::c_void;
-    }
-    let Some(own) = find_own_window() else { return false };
-    unsafe { GetForegroundWindow() == own }
-}
-
-#[cfg(not(windows))]
-fn window_is_foreground() -> bool { true }
-
-/// Is the window minimised or hidden? Both mean the user cannot see it.
-#[cfg(windows)]
-fn window_is_minimised() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn IsIconic(hwnd: *mut core::ffi::c_void) -> i32;
-    }
-    let Some(own) = find_own_window() else { return false };
-    unsafe { IsIconic(own) != 0 }
-}
-
-#[cfg(not(windows))]
-fn window_is_minimised() -> bool { false }
-
-/// True when the user can actually see the window and it has focus.
-fn window_is_attended() -> bool {
-    !window_is_minimised() && window_is_foreground()
-}
+fn window_is_attended(_: &Dashboard) -> bool { true }
 
 /// Log a one-off status line for the CLI self-check modes.
 ///
@@ -1827,6 +1792,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dashboard_keeps_feedback_and_defers_refresh_during_backup() {
+        use slint::platform::{Platform, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(MinimalSoftwareWindow::new(Default::default()))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let ui = Dashboard::new().unwrap();
+        ui.on_same_name(|left, right| left.eq_ignore_ascii_case(&right));
+        ui.set_busy(true);
+        ui.set_management_active(true);
+        ui.set_active_kind(5);
+        ui.set_active_source("Ubuntu".into());
+        ui.set_active_target("Copy".into());
+        assert!(!can_run_light(&ui, "ubuntu"));
+        assert!(!can_run_light(&ui, "COPY"));
+        assert!(can_run_light(&ui, "Debian"));
+        ui.set_light_busy(true);
+        assert!(!can_run_light(&ui, "Debian"));
+        ui.set_home_notice_text(Feedback::key("proxy.saved", &[]).into());
+        finish_light(&ui, true);
+        assert!(ui.get_busy() && ui.get_refresh_pending());
+        assert!(!ui.get_light_busy());
+        ui.set_active_kind(4);
+        assert!(!can_run_light(&ui, "Debian"));
+        ui.set_language_index(1);
+        assert!(ui.get_home_notice().contains("saved"));
+        ui.set_language_index(2);
+        assert!(ui.get_home_notice().contains("保存"));
+        ui.set_language_index(0);
+        assert!(ui.get_home_notice().contains("已保存"));
+    }
+
+    #[test]
     fn selection_survives_reordering_and_clears_on_removal() {
         let names = ["Ubuntu".into(), "Debian".into()];
         assert_eq!(selected_index(&names, ""), -1);
@@ -1836,12 +1837,15 @@ mod tests {
     }
 
     #[test]
-    fn resource_fields_use_whole_gib_only() {
+    fn resource_fields_preserve_fractional_sizes() {
         let config = "config\nprocessors=8\nmemory=4096MB\nswap=0GB";
         assert_eq!(resource_input(config, "processors"), "8");
         assert_eq!(resource_input(config, "memory"), "4");
         assert_eq!(resource_input(config, "swap"), "0");
-        assert_eq!(resource_input("memory=1536MB", "memory"), "");
+        assert_eq!(resource_input("memory=1536MiB", "memory"), "1536MB");
+        assert_eq!(resource_input("memory=8G", "memory"), "8");
+        assert_eq!(resource_input("memory=16GiB", "memory"), "16");
+        assert_eq!(resource_input("swap=0", "swap"), "0");
     }
 
     #[test]

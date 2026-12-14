@@ -6,7 +6,7 @@ pub use managed_child::ManagedChild;
 mod archive;
 pub mod hermes;
 pub use archive::{TaskProgress, TaskReporter};
-pub use management::{manage, Management};
+pub use management::{manage, resource_mib, Management};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Distribution {

@@ -49,15 +49,10 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             save_wsl2(&path, &current, &updated, "WSL 自动代理设置")
         }
         Management::Resources { cpu, memory, swap } => {
-            let cpu = cpu.trim().parse::<u32>().ok().filter(|n| (1..=1024).contains(n))
-                .ok_or("CPU 数量须为 1–1024 的整数。")?;
-            let memory = gib(memory, false)?;
-            let swap = gib(swap, true)?;
+            let values = resource_values(cpu, memory, swap)?;
             let path = global_config()?;
             let current = read_config(&path)?;
-            let updated = update_wsl2(&current, &[
-                ("processors", cpu.to_string()), ("memory", format!("{memory}GB")), ("swap", format!("{swap}GB")),
-            ])?;
+            let updated = update_wsl2(&current, &values)?;
             save_wsl2(&path, &current, &updated, "资源设置")
         }
         Management::DiskInfo { distro } => {
@@ -196,11 +191,12 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", service]).is_ok()
             }).ok_or("发行版须启用 systemd 并安装 OpenSSH Server。")?;
             let socket_name = if service == "sshd.service" { "sshd.socket" } else { "ssh.socket" };
+            let mut use_socket = false;
             if mode != "status" {
                 if mode == "stop" && run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", socket_name]).is_ok() {
                     run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", "stop", socket_name])?;
                 }
-                let use_socket = mode == "start" && ["is-active", "is-enabled"].iter().any(|check|
+                use_socket = mode == "start" && ["is-active", "is-enabled"].iter().any(|check|
                     run_wsl(&["--distribution", &row.name, "--exec", "systemctl", check, "--quiet", socket_name]).is_ok());
                 let unit = if use_socket { socket_name } else { service };
                 run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, unit])?;
@@ -208,7 +204,9 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             let state = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", service])?;
             let socket = run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "show", "--property=ActiveState", "--value", socket_name])
                 .unwrap_or_default();
-            if mode == "start" && state.trim() != "active" { return Err(format!("SSH 未进入运行状态：{}", state.trim())); }
+            if mode == "start" && !ssh_started(use_socket, &state, &socket) {
+                return Err(format!("SSH 未进入运行状态：{service}={}, {socket_name}={}", state.trim(), socket.trim()));
+            }
             if mode == "stop" && (state.trim() != "inactive" || socket.trim() == "active") {
                 return Err(format!("SSH 尚未确认关闭：{}", state.trim()));
             }
@@ -611,15 +609,21 @@ fn import_archive(
     let result = super::run_wsl_tracked(&["--import", name, destination_arg, input_arg, "--version", version],
         Duration::from_secs(3600), &mut interrupted);
     if !interrupted && result.is_err() { let _ = fs::remove_dir(target); }
+    let mut warning = String::new();
     if let Some(stage) = scratch {
         if interrupted {
             stage.retain();
         } else if let Err(error) = (task.scratch)(stage.path(), false) {
-            stage.retain();
-            return Err(format!("{}\n更新临时归档记录失败：{error}", result.err().unwrap_or_else(|| "导入命令已完成".into())));
+            warning = format!("\n更新临时归档记录失败：{error}");
         }
     }
-    result.map_err(|error| format!("导入未完成。请检查 WSL 注册状态和目标目录后再重试。\n{error}"))?;
+    result.map_err(|error| format!("导入未完成。请检查 WSL 注册状态和目标目录后再重试。\n{error}{warning}"))?;
+    verify_import(name, version, task)
+        .map(|message| format!("{message}{warning}"))
+        .map_err(|error| format!("{error}{warning}"))
+}
+
+fn verify_import(name: &str, version: &str, task: &TaskReporter<'_>) -> Result<String, String> {
     task.phase("正在核对新发行版的注册信息", false);
     let created = instance(name)?;
     if created.version.map(|number| number.to_string()).as_deref() != Some(version) {
@@ -655,6 +659,52 @@ fn new_directory(value: &str) -> Result<PathBuf, String> {
         return Err("目标须是尚不存在的目录，且上一级目录已存在。".into());
     }
     Ok(path)
+}
+
+fn ssh_started(use_socket: bool, service: &str, socket: &str) -> bool {
+    service.trim() == "active" || (use_socket && socket.trim() == "active")
+}
+
+fn resource_values(cpu: &str, memory: &str, swap: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let mut values = Vec::new();
+    if !cpu.trim().is_empty() {
+        let count = cpu.trim().parse::<u32>().ok().filter(|n| (1..=1024).contains(n))
+            .ok_or("CPU 数量须为 1–1024 的整数。")?;
+        values.push(("processors", count.to_string()));
+    }
+    for (key, input) in [("memory", memory), ("swap", swap)] {
+        if input.trim().is_empty() { continue; }
+        let mb = resource_mib(input).filter(|n| *n > 0 || key == "swap")
+            .ok_or("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。")?;
+        let size = if mb % 1024 == 0 { format!("{}GB", mb / 1024) } else { format!("{mb}MB") };
+        values.push((key, size));
+    }
+    if values.is_empty() { return Err("请至少填写一项资源设置。".into()); }
+    Ok(values)
+}
+
+/// Bare UI values are GiB. Never round a fractional MiB when saving.
+pub fn resource_mib(input: &str) -> Option<u32> {
+    let upper = input.trim().to_ascii_uppercase();
+    let split = upper.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(upper.len());
+    let multiplier = match upper[split..].trim() {
+        "" | "G" | "GB" | "GIB" => 1024,
+        "M" | "MB" | "MIB" => 1,
+        _ => return None,
+    };
+    let number = &upper[..split];
+    if number.ends_with('.') { return None; }
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let base = whole.parse::<u64>().ok()?.checked_mul(multiplier)?;
+    let fraction = fraction.trim_end_matches('0');
+    let extra = if fraction.is_empty() { 0 } else {
+        let scale = 10u64.checked_pow(fraction.len().try_into().ok()?)?;
+        let part = fraction.parse::<u64>().ok()?.checked_mul(multiplier)?;
+        if part % scale != 0 { return None; }
+        part / scale
+    };
+    let total = base.checked_add(extra)?;
+    (total <= 1_048_576 * 1024).then_some(total as u32)
 }
 
 fn gib(value: &str, zero_allowed: bool) -> Result<u32, String> {
@@ -763,7 +813,8 @@ fn prune_config_backups(parent: &Path, keep: usize) {
     }
 }
 
-fn read_wsl2_value(config: &str, name: &str) -> Option<String> {    let mut in_wsl2 = false;
+fn read_wsl2_value(config: &str, name: &str) -> Option<String> {
+    let mut in_wsl2 = false;
     let mut value = None;
     for line in config.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.starts_with('[') && line.contains(']') {
@@ -817,6 +868,27 @@ fn update_wsl2(original: &str, values: &[(&str, String)]) -> Result<String, Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn socket_activation_can_precede_service_start() {
+        assert!(super::ssh_started(true, "inactive", "active\n"));
+        assert!(super::ssh_started(false, "active", "inactive"));
+        assert!(!super::ssh_started(false, "inactive", "active"));
+        assert!(!super::ssh_started(true, "inactive", "failed"));
+    }
+
+    #[test]
+    fn partial_resource_update_preserves_other_keys() {
+        let edits = super::resource_values("", "1.5 GiB", "").unwrap();
+        let config = super::update_wsl2("[wsl2]\nprocessors=2\nswap=0\n", &edits).unwrap();
+        assert!(config.contains("memory=1536MB"));
+        assert!(config.contains("processors=2\nswap=0"));
+        assert!(super::resource_values("", "", "0").is_ok());
+        assert!(super::resource_values("", "", "").is_err());
+        for invalid in ["0", "1.2MB", "1TB", "18446744073709551615G", "-1"] {
+            assert!(super::resource_values("", invalid, "").is_err());
+        }
+    }
+
     use super::*;
     #[test]
     fn reads_linux_root_usage_from_posix_df() {

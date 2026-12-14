@@ -100,8 +100,10 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("已向 VS Code 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 ms-vscode-remote.remote-wsl，否则无法连接。", "Install ms-vscode-remote.remote-wsl in VS Code to connect.", "接続には VS Code で ms-vscode-remote.remote-wsl をインストールしてください。"),
     ("无法读取 Linux 主目录。", "Could not read the Linux home directory.", "Linux ホームディレクトリを取得できません。"),
     ("已有任务正在运行，请完成后重试。", "A task is running. Try again when it finishes.", "タスクの完了後に再試行してください。"),
-    ("无法连接，请检查主机和端口。", "Could not connect. Check the host and port.", "接続できません。ホストとポートを確認してください。"),
-    ("连接超时。", "The connection timed out.", "接続がタイムアウトしました。"),
+    ("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。", "Enter a valid size such as 1.5 GiB or 1536 MB. Only swap can be zero.", "1.5 GiB や 1536 MB などの容量を入力してください。0 はスワップのみ指定できます。"),
+    ("请至少填写一项资源设置。", "Enter at least one resource setting.", "リソース設定を少なくとも 1 つ入力してください。"),
+    ("未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。", "VS Code was not found. Specify the full path to Code.exe.", "VS Code が見つかりません。Code.exe のフルパスを指定してください。"),
+    ("请选择 VS Code 或 VS Code Insiders 的可执行文件。", "Select the VS Code or VS Code Insiders executable.", "VS Code または VS Code Insiders の実行ファイルを選択してください。"),
     ("无法确认源发行版的 WSL 版本。", "Could not determine the source distribution's WSL version.", "移行元のディストリビューションの WSL バージョンを確認できませんでした。"),
     ("请输入完整的绝对路径。", "Enter an absolute path.", "絶対パスを入力してください。"),
     ("请输入有效的新发行版名称，WSL 版本只接受 1 或 2。", "Enter a valid new distribution name and select WSL 1 or 2.", "有効な新しいディストリビューション名を入力し、WSL 1 または 2 を選択してください。"),
@@ -251,6 +253,8 @@ const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
     ("Hermes 配置面板提前退出（", "Hermes dashboard exited early (", "Hermes ダッシュボードが終了しました（"),
     ("等待本机 Hermes 配置面板超时。", "Hermes dashboard timed out.", "Hermes ダッシュボードがタイムアウトしました。"),
     ("当前 WSL 配置：", "Current WSL setting: ", "現在の WSL 設定："),
+    ("SSH 未进入运行状态：", "SSH did not start: ", "SSH を起動できません："),
+    ("SSH 尚未确认关闭：", "SSH shutdown unconfirmed: ", "SSH の停止を確認できません："),
     ("已向 VS Code 发出连接请求。无法确认 WSL 扩展：", "VS Code launched. Could not verify the WSL extension: ", "VS Code を起動しました。WSL 拡張機能を確認できません："),
     ("导入未完成。请检查 WSL 注册状态和目标目录后再重试。", "Import incomplete. Check registration and destination before retrying.", "インポート未完了です。登録状態と保存先を確認してください。"),
     ("连接成功 · ", "Connected · ", "接続成功 · "),
@@ -305,8 +309,37 @@ pub fn notice(message: &str) -> String {
     render_notice(language_index(), message)
 }
 
+/// Keep each UI message independent of the language active on a worker thread.
+#[derive(Clone, Default)]
+pub struct Feedback(pub [String; 3]);
+
+impl Feedback {
+    pub fn new(render: impl Fn(u8) -> String) -> Self {
+        Self([0, 1, 2].map(render))
+    }
+
+    pub fn key(id: &str, args: &[(&str, &str)]) -> Self {
+        Self::new(|lang| render(lang, id, args))
+    }
+
+    pub fn raw(source: &str) -> Self {
+        Self::new(|lang| render_notice(lang, source))
+    }
+
+    pub fn error(id: &str, error: &str) -> Self {
+        Self::new(|lang| render(lang, id, &[("error", &render_notice(lang, error))]))
+    }
+}
+
+impl From<Feedback> for crate::Localized {
+    fn from(value: Feedback) -> Self {
+        let [zh, en, ja] = value.0;
+        Self { zh: zh.into(), en: en.into(), ja: ja.into() }
+    }
+}
+
 /// Translate application text while leaving the underlying diagnostic intact.
-fn render_notice(language: u8, message: &str) -> String {
+pub fn render_notice(language: u8, message: &str) -> String {
     if language == 0 { return message.to_owned(); }
     let ja = language == 2;
     if let Some(path) = message.strip_suffix(" · 当前使用 WSL 默认资源设置。") {
@@ -325,6 +358,12 @@ fn render_notice(language: u8, message: &str) -> String {
     if message.starts_with("注册目录：") || message.starts_with("SSH 服务 ") || message.starts_with("资源设置已保存") || message.starts_with("WSL 自动代理设置已保存") {
         let mut output = message.to_owned();
         for (zh, en, jp) in [
+            ("无法读取（可能是 WSL 1 或自定义磁盘）", "Unavailable (WSL 1 or custom disk)", "取得できません（WSL 1 またはカスタムディスク）"),
+            ("发行版已停止，启动后可读取 Linux 磁盘用量。", "Start the distribution to view Linux disk usage.", "Linux ディスク使用量を表示するには起動してください。"),
+            ("运行状态未知，暂时无法读取 Linux 磁盘用量。", "Linux disk usage unavailable because the running state is unknown.", "稼働状態が不明なため Linux ディスク使用量を取得できません。"),
+            ("监听信息暂不可用：", "Listener details unavailable: ", "待受情報を取得できません："),
+            ("未能读取监听地址，请确认 ss 或 ip 命令可用，并且 SSH 服务已启动。", "Check that ss or ip is available and the SSH service is running.", "ss または ip が使用可能で SSH サービスが起動しているか確認してください。"),
+            ("从 Windows 用 ssh 用户名@地址 连接；能否跨主机访问还取决于 WSL 网络模式与主机防火墙。", "Connect from Windows with ssh user@address. Remote access depends on WSL networking and the host firewall.", "Windows から ssh ユーザー名@アドレス で接続します。外部からの接続は WSL ネットワークとホストのファイアウォールに依存します。"),
             ("注册目录：", "Registered directory: ", "登録先："), ("VHDX 文件长度：", "VHDX size: ", "VHDX サイズ："),
             ("Linux 根文件系统：总容量 ", "Linux root filesystem: total ", "Linux ルート：合計 "),
             (" · 已用 ", " · Used ", " · 使用済み "), (" · 可用 ", " · Available ", " · 空き "),
@@ -676,6 +715,18 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_retains_all_languages() {
+        let saved = Feedback::key("proxy.saved", &[]);
+        assert!(saved.0[1].contains("saved"));
+        assert!(saved.0[2].contains("保存"));
+        let disk = Feedback::raw("注册目录：C:\\Test\n发行版已停止，启动后可读取 Linux 磁盘用量。");
+        assert!(disk.0[1].contains("Start the distribution"));
+        assert!(disk.0[2].contains("起動"));
+        let ssh = Feedback::raw("SSH 服务 ssh.service：inactive；SSH 套接字正在监听\n监听信息暂不可用：details");
+        assert!(ssh.0[1].contains("Listener details unavailable: details"));
+    }
 
     #[test]
     fn translates_proxy_and_backup_diagnostics() {
