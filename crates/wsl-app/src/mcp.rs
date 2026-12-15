@@ -91,6 +91,8 @@ fn valid_lifecycle_name(name: &str) -> bool {
 }
 
 fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
+    // Reserve the bounded file-lock retries for contention with other processes.
+    static AUDIT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::fs::create_dir_all(folder)?;
     let now = chrono::Utc::now();
     let mut record = context.clone();
@@ -99,6 +101,7 @@ fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
     let mut line = serde_json::to_vec(&record)?;
     line.push(b'\n');
     let path = folder.join(format!("mcp-audit-{}.jsonl", now.format("%Y-%m-%d")));
+    let _writer = AUDIT_WRITE.lock().unwrap_or_else(|error| error.into_inner());
     let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
     crate::logging::lock_writer(&file)?;
     file.write_all(&line)?;
@@ -194,9 +197,14 @@ mod tests {
     fn concurrent_audit_entries_stay_parseable() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
+        let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
+            let start = &start;
             for id in 0..8 {
-                scope.spawn(move || audit(folder, &json!({"sequence": id}), "test").unwrap());
+                scope.spawn(move || {
+                    start.wait();
+                    audit(folder, &json!({"sequence": id}), "test").unwrap();
+                });
             }
         });
         let mut ids = Vec::new();
