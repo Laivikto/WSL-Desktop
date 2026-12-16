@@ -1,40 +1,40 @@
 # WSL Desktop
 
-简体中文 · [English](README.en.md)
+English · [简体中文](README.zh.md) · [Download for Windows](https://github.com/Laivikto/WSL-Desktop/releases/latest)
 
-WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和 Slint 构建。你可以从一个窗口管理 Linux 发行版、磁盘、备份和任务记录。
+WSL Desktop is a graphical WSL manager for Windows 11 built with Rust and Slint. Manage Linux distributions, storage, backups, and task history from one window.
 
-## 下载与首次运行
+## Download and first run
 
-1. 在 Windows 11 x64 上打开 [最新版本](https://github.com/Laivikto/WSL-Desktop/releases/latest)，展开 **Assets**，下载 `WSL-Desktop.exe`。
-2. 把 EXE 放进自己的可写文件夹，双击打开。程序优先将设置和日志保存在这个文件夹，目录不可写时改用 %LOCALAPPDATA%\WSL-Desktop，仅在该位置也不可用时使用临时目录。实际路径可在「设置」中查看。
-3. 打开「我的发行版」，点击「刷新」。在 Windows 终端运行 `wsl -l -v`，可核对发行版名称、运行状态和 WSL 版本。
+1. On Windows 11 x64, open the [latest release](https://github.com/Laivikto/WSL-Desktop/releases/latest) and download `WSL-Desktop.exe` under **Assets**.
+2. Put the EXE in a folder you can write to and double-click it. The app saves settings and logs alongside the EXE when possible and falls back to %LOCALAPPDATA%\WSL-Desktop, then to the temporary directory if necessary. Check **Settings** for the actual location.
+3. Open **My distributions** and click **Refresh**. To cross-check distribution names, running states, and WSL versions, run `wsl -l -v` in Windows Terminal.
 
-如果应用显示「状态未知」，说明它已读取发行版登记信息，但未能获取实时状态。可在「设置」中查看日志。若日志出现 `Wsl/E_ACCESSDENIED`，而终端能列出发行版，可关闭应用，从同一个终端运行 EXE，再次刷新。
+If a distribution shows an unknown state, the app found its registration but could not read its live status. Check the logs in **Settings**. If the logs show `Wsl/E_ACCESSDENIED` and your terminal can list distributions, close the app, launch the EXE from that terminal, and refresh.
 
-## 功能
+## Features
 
-| 模块 | 可以做什么 |
+| Area | What you can do |
 | --- | --- |
-| 发行版 | 查看 WSL 版本、运行状态、注册目录和可读取的 VHDX 文件大小。启动、停止、重启，打开终端、Linux 文件或 VS Code。 |
-| 发行版目录 | 浏览 WSL 官方在线目录，选择安装位置，查看安装进度和任务结果。 |
-| 资源与磁盘 | 配置当前 Windows 用户下所有 WSL 2 实例共享的 CPU、内存和交换空间。移动、扩容、克隆，以及将 WSL 1 搬迁到新实例。 |
-| 备份与还原 | 导出 TAR 或流式压缩的 TAR.GZ，从归档还原到新名称和新目录。 |
-| 任务中心 | 排队执行管理任务、查看结果、在受支持阶段取消操作，以及核对中断后可能已经生效的结果。 |
-| 网络与 SSH | 测试直连、系统代理或自定义代理，编辑 WSL 2 自动代理设置，查询和切换已安装的 Linux SSH 服务。 |
-| 设置与日志 | 跟随系统、浅色和深色主题，中英日界面，日志分页、轮转和清理。 |
-| Hermes 与本地 MCP | 管理专用 Hermes WSL 2 实例及本机配置面板。MCP 默认仅列出发行版，可显式授权指定实例的启停。 |
+| Distributions | Check WSL versions, running states, registered locations, and readable VHDX file sizes. Start, stop, or restart a distribution and open its terminal, Linux files, or VS Code. |
+| Distribution catalog | Browse the official WSL catalog online, choose an install location, and track installation progress and results. |
+| Resources and storage | Configure CPU, memory, and swap shared by all WSL 2 distributions under your Windows account. Move, resize, or clone distributions and migrate a WSL 1 distribution to a new instance. |
+| Backup and restore | Export TAR or streaming-compressed TAR.GZ archives. Restore an archive to a new distribution name and folder. |
+| Task Center | Queue management jobs, review results, cancel during supported stages, and verify outcomes after an interruption. |
+| Networking and SSH | Test direct connections and system or custom proxies, configure WSL 2 automatic proxy settings, and check, start, or stop an installed Linux SSH service. |
+| Settings and logs | Choose system, light, or dark appearance. Switch between Chinese, English, and Japanese. Browse, rotate, and clean up logs. |
+| Hermes and local MCP | Manage a dedicated Hermes WSL 2 instance and its local configuration dashboard. The MCP server lists distributions by default and can grant start and stop access to a named instance. |
 
-## 运行条件
+## Requirements
 
-- Windows 11，已安装并启用 WSL。可在 Windows 终端运行 `wsl -l -v` 查看状态。
-- 移动、扩容和指定目录安装依赖本机 WSL 版本支持相应命令。
+- Windows 11 with WSL installed and enabled. Run `wsl -l -v` in Windows Terminal to check installed distributions.
+- Moving distributions, resizing disks, and installing to a custom path require a WSL version that supports the corresponding commands.
 
-## 从源码构建
+## Build from source
 
-需要 **Rust 1.93 或更新版本**和与目标匹配的 Windows 工具链。MSVC 目标需要 Visual Studio Build Tools 的 C++ 工具集和 Windows SDK。GNU 目标需要 MinGW-w64 链接器及 `windres`。
+Use **Rust 1.93 or later** and a toolchain for your Windows target. MSVC requires the C++ toolset from Visual Studio Build Tools and the Windows SDK. GNU requires the MinGW-w64 linker and `windres`.
 
-在仓库根目录运行：
+Run these commands from the repository root.
 
 ```powershell
 cargo test --workspace --locked
@@ -42,19 +42,19 @@ cargo build --release --locked
 .\target\release\wsl-desktop.exe
 ```
 
-应用和 UI 位于 `crates/wsl-app`，WSL 命令、磁盘及归档处理位于 `crates/wsl-core`。
+`crates/wsl-app` contains the desktop app and UI. `crates/wsl-core` handles WSL commands, disks, and archives.
 
-## 操作说明
+## Usage notes
 
-- **备份和还原**：先停止源实例，再选择目标目录，保存为 `.tar` 或 `.tar.gz`。还原时使用新名称和未创建的目标目录。WSL 直接导入压缩归档。程序按压缩文件大小的三倍预检可用空间，实际占用可能更高。扩容会在确认全部发行版停止后执行 wsl --shutdown。
-- **在线安装取消**：如果 WSL 已接手注册，取消后任务可能进入「待核对」。请先查看发行版列表和目标目录，再决定是否重试。
-- **资源设置**：CPU、内存、交换空间和自动代理写入当前 Windows 用户的 `.wslconfig`，通常在所有 WSL 实例停止后重新启动时生效。应用连接测试中的代理设置与 WSL 自己的下载行为各自生效。
-- **SSH**：需要目标发行版已运行，并已启用 systemd、安装 OpenSSH Server。应用可以查询服务和启停，远程是否可达取决于 WSL 网络和防火墙设置。
-- **Hermes**：在「资源与备份 → Hermes Agent」用可信来源的 Linux rootfs TAR 创建 `Hermes-Agent`，或使用已注册的同名 WSL 2 实例。安装需要 `curl`、`bash`、`flock` 和 `sha256sum`。Hermes 可使用直连、Windows 为安装脚本解析的代理或无认证自定义代理。带认证的代理仅用于连接测试。WSL 2 NAT 下的回环地址指向 Linux，请使用 WSL 可访问的代理地址。Ubuntu 24.04 实测还需要 `libatomic1`。安装后可检测版本，打开仅监听本机的配置面板。模型登录和密钥在面板里配置。
+- **Backup and restore.** Stop the source distribution and save the backup as `.tar` or `.tar.gz`. Restore with a new distribution name and a destination directory that does not exist yet. WSL imports compressed backups directly. The free-space check uses three times the compressed size. Actual usage may be higher. Resize shuts down WSL after checking that all distributions are stopped.
+- **Canceling an online installation.** If WSL has started registration, the canceled task may require verification. Check the distribution list and destination directory before retrying.
+- **Resource settings.** CPU, memory, swap, and automatic proxy settings are written to the current Windows user's `.wslconfig`. They usually take effect after all WSL instances stop and WSL starts again. The app's proxy settings for connection tests are independent of WSL downloads.
+- **SSH.** The distribution must be running with systemd enabled and OpenSSH Server installed. You can check, start, or stop the service from the app. Remote connectivity depends on your WSL networking and firewall settings.
+- **Hermes.** In **Resources and backups**, use the **Hermes Agent** section to create `Hermes-Agent` from a trusted Linux rootfs TAR, or use a registered WSL 2 distribution with that name. Installation requires `curl`, `bash`, `flock` and `sha256sum`. Hermes supports direct connections, the Windows proxy resolved for the installer, and unauthenticated custom proxies. Authenticated proxies are available for connection tests only. In WSL 2 NAT mode, loopback points to Linux. Use a proxy reachable from WSL. Testing on Ubuntu 24.04 also required `libatomic1`. After installation, check the installed version and open the local-only dashboard to configure model sign-in and API keys.
 
-## 本地 MCP
+## Local MCP
 
-将以下配置添加到支持本地 stdio MCP 服务的客户端，把路径改成实际的 EXE 路径。
+Add the following configuration to a client that supports local stdio MCP servers. Replace the example path with the location of your EXE.
 
 ```json
 {
@@ -67,10 +67,10 @@ cargo build --release --locked
 }
 ```
 
-默认只提供 `wsl_list`。需要启停时可显式追加 `--allow-lifecycle` 和目标发行版名称。该模式会把读取与启停范围限定到该实例。调用记录写入本地日志目录。
+By default the server exposes `wsl_list`. To allow start and stop operations, append `--allow-lifecycle` and the target distribution name to `args`. Listing and lifecycle operations are then scoped to that instance. Calls are recorded in the local log directory.
 
-## 验证状态
+## Verification status
 
-本机已验证 Windows x64 构建、WSL 发行版读取，以及独立 WSL 2 实例中的 Hermes 安装和本机面板 HTTP 响应。Hermes 面板按钮到真实模型回复、ARM64、只读 U 盘、跨盘迁移和大文件中断恢复仍待完整实机验收。部分后台提示仍在补齐英日文。
+Testing on Windows x64 covered building the app, listing WSL distributions, installing Hermes in a dedicated WSL 2 instance, and checking the local dashboard's HTTP response. Testing is still pending for model responses from the dashboard, ARM64, read-only USB drives, moving distributions between drives, and recovery after large-file operations are interrupted. Some background messages still need English and Japanese translations.
 
-提交问题时请附上 Windows 版本、`wsl --version`、复现步骤和已去除个人路径、凭据的相关日志。
+When opening an issue, include your Windows version, the output of `wsl --version`, steps to reproduce the problem, and relevant logs with personal paths and credentials removed.
