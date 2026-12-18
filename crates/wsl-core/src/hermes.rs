@@ -38,10 +38,15 @@ script=$(mktemp)
 trap 'rm -f -- "$script"' EXIT
 # Inherit WSL autoProxy unless an explicit endpoint overrides it.
 if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
-    unset all_proxy ALL_PROXY
+    case "$WSLD_HERMES_PROXY" in
+        socks5://*) export all_proxy="$WSLD_HERMES_PROXY" ALL_PROXY="$WSLD_HERMES_PROXY" ;;
+        *) unset all_proxy ALL_PROXY ;;
+    esac
     export https_proxy="$WSLD_HERMES_PROXY" HTTPS_PROXY="$WSLD_HERMES_PROXY"
     export http_proxy="$WSLD_HERMES_PROXY" HTTP_PROXY="$WSLD_HERMES_PROXY"
-    export no_proxy="${WSLD_HERMES_BYPASS:-}" NO_PROXY="${WSLD_HERMES_BYPASS:-}"
+    if [ -n "${WSLD_HERMES_BYPASS:-}" ]; then
+        export no_proxy="$WSLD_HERMES_BYPASS" NO_PROXY="$WSLD_HERMES_BYPASS"
+    fi
     unset WSLD_HERMES_PROXY WSLD_HERMES_BYPASS
 fi
 # Hermes v1.0.0, immutable upstream revision and SHA-256 of scripts/install.sh.

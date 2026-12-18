@@ -709,6 +709,7 @@ fi
 cp "$conf" "$conf.wsl-desktop.bak"
 awk -v u="$user" '
 BEGIN { inuser = 0; done = 0 }
+{ sub(/\r$/, "") }
 tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*([#;].*)?$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
 /^[[:space:]]*\[/ { inuser = 0 }
 inuser && tolower($0) ~ /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }

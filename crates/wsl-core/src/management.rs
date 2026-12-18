@@ -92,7 +92,8 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             if row.version != Some(2) || distributions()?.iter().any(|d| d.running != Some(false)) {
                 return Err("扩容前请先关闭全部 WSL 发行版。所选发行版须为 WSL 2。".into());
             }
-            let size = format!("{}GB", gib(size, false)?);
+            let mb = resource_mib(size).filter(|n| *n > 0).ok_or("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。")?;
+            let size = format!("{mb}MB");
             task.phase("正在扩展虚拟磁盘，由 WSL 调整文件系统", false);
             run_wsl(&["--shutdown"])?;
             run_wsl_for(&["--manage", &row.name, "--resize", &size], long)?;
@@ -208,7 +209,7 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 return Err(format!("SSH 未进入运行状态：{service}={}, {socket_name}={}", state.trim(), socket.trim()));
             }
             if mode == "stop" && (state.trim() != "inactive" || socket.trim() == "active") {
-                return Err(format!("SSH 尚未确认关闭：{}", state.trim()));
+                return Err(format!("SSH 尚未确认关闭：{service}={}, {socket_name}={}", state.trim(), socket.trim()));
             }
             let listening = if state.trim() == "active" || socket.trim() == "active" {
                 ssh_listener(&row.name).unwrap_or_else(|error| format!("\n监听信息暂不可用：{error}"))
@@ -667,13 +668,19 @@ fn ssh_started(use_socket: bool, service: &str, socket: &str) -> bool {
 
 fn resource_values(cpu: &str, memory: &str, swap: &str) -> Result<Vec<(&'static str, String)>, String> {
     let mut values = Vec::new();
-    if !cpu.trim().is_empty() {
+    if cpu.trim().eq_ignore_ascii_case("default") {
+        values.push(("processors", String::new()));
+    } else if !cpu.trim().is_empty() {
         let count = cpu.trim().parse::<u32>().ok().filter(|n| (1..=1024).contains(n))
             .ok_or("CPU 数量须为 1–1024 的整数。")?;
         values.push(("processors", count.to_string()));
     }
     for (key, input) in [("memory", memory), ("swap", swap)] {
         if input.trim().is_empty() { continue; }
+        if input.trim().eq_ignore_ascii_case("default") {
+            values.push((key, String::new()));
+            continue;
+        }
         let mb = resource_mib(input).filter(|n| *n > 0 || key == "swap")
             .ok_or("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。")?;
         let size = if mb % 1024 == 0 { format!("{}GB", mb / 1024) } else { format!("{mb}MB") };
@@ -683,13 +690,14 @@ fn resource_values(cpu: &str, memory: &str, swap: &str) -> Result<Vec<(&'static 
     Ok(values)
 }
 
-/// Bare UI values are GiB. Never round a fractional MiB when saving.
+/// Bare UI values are GiB. Round GiB/TiB up to whole MiB. Explicit MiB inputs must be integral.
 pub fn resource_mib(input: &str) -> Option<u32> {
     let upper = input.trim().to_ascii_uppercase();
     let split = upper.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(upper.len());
     let multiplier = match upper[split..].trim() {
         "" | "G" | "GB" | "GIB" => 1024,
         "M" | "MB" | "MIB" => 1,
+        "T" | "TB" | "TIB" => 1024 * 1024,
         _ => return None,
     };
     let number = &upper[..split];
@@ -700,16 +708,11 @@ pub fn resource_mib(input: &str) -> Option<u32> {
     let extra = if fraction.is_empty() { 0 } else {
         let scale = 10u64.checked_pow(fraction.len().try_into().ok()?)?;
         let part = fraction.parse::<u64>().ok()?.checked_mul(multiplier)?;
-        if part % scale != 0 { return None; }
-        part / scale
+        if multiplier == 1 { return None; }
+        part.div_ceil(scale)
     };
     let total = base.checked_add(extra)?;
     (total <= 1_048_576 * 1024).then_some(total as u32)
-}
-
-fn gib(value: &str, zero_allowed: bool) -> Result<u32, String> {
-    value.trim().parse::<u32>().ok().filter(|n| (*n != 0 || zero_allowed) && *n <= 1_048_576)
-        .ok_or_else(|| "容量须为整数，单位 GiB。只有交换空间允许填写 0。".into())
 }
 
 fn global_config() -> Result<PathBuf, String> {
@@ -839,7 +842,7 @@ fn update_wsl2(original: &str, values: &[(&str, String)]) -> Result<String, Stri
     let mut lines = Vec::new();
     let mut in_wsl2 = false;
     let mut found = false;
-    let settings = values.iter().map(|(key, value)| format!("{key}={value}"));
+    let settings = values.iter().filter(|(_, value)| !value.is_empty()).map(|(key, value)| format!("{key}={value}"));
     let (bom, source) = original.strip_prefix('\u{feff}').map_or(("", original), |s| ("\u{feff}", s));
     for line in source.lines() {
         let clean = line.trim();
@@ -877,6 +880,14 @@ mod tests {
     }
 
     #[test]
+    fn resource_units_and_reset() {
+        assert_eq!(super::resource_mib("1.2 GiB"), Some(1229));
+        assert_eq!(super::resource_mib("1TB"), Some(1048576));
+        let edits = super::resource_values("default", "DEFAULT", "").unwrap();
+        assert_eq!(super::update_wsl2("[wsl2]\nMemory=4GB\nprocessors=2\nswap=0\n", &edits).unwrap(), "[wsl2]\nswap=0\n");
+    }
+
+    #[test]
     fn partial_resource_update_preserves_other_keys() {
         let edits = super::resource_values("", "1.5 GiB", "").unwrap();
         let config = super::update_wsl2("[wsl2]\nprocessors=2\nswap=0\n", &edits).unwrap();
@@ -884,7 +895,7 @@ mod tests {
         assert!(config.contains("processors=2\nswap=0"));
         assert!(super::resource_values("", "", "0").is_ok());
         assert!(super::resource_values("", "", "").is_err());
-        for invalid in ["0", "1.2MB", "1TB", "18446744073709551615G", "-1"] {
+        for invalid in ["0", "1.2MB", "1.2.3", "18446744073709551615G", "-1"] {
             assert!(super::resource_values("", invalid, "").is_err());
         }
     }

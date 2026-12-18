@@ -69,6 +69,20 @@ pub fn task_title(title: &str) -> String {
 }
 
 const MESSAGES: &[(&str, &str, &str)] = &[
+    ("请先完成或移除涉及该发行版的队列任务。", "Finish or remove queued tasks for this distribution first.", "このディストリビューションの待機タスクを完了または削除してください。"),
+    ("请先启动发行版。", "Start the distribution first.", "先にディストリビューションを起動してください。"),
+    ("发行版须启用 systemd 并安装 OpenSSH Server。", "Enable systemd and install OpenSSH Server in the distribution.", "systemd を有効にし、OpenSSH Server をインストールしてください。"),
+    ("未知的 SSH 操作。", "Unknown SSH operation.", "不明な SSH 操作です。"),
+    ("发行版名称无效。", "Invalid distribution name.", "ディストリビューション名が無効です。"),
+    ("用户名只能包含字母、数字、下划线、连字符和点。", "Use only letters, digits, underscores, hyphens and dots in usernames.", "ユーザー名には英数字、下線、ハイフン、ピリオドのみ使用できます。"),
+    ("写入后未能从 /etc/wsl.conf 读到默认用户。", "Could not read the default user back from /etc/wsl.conf.", "保存後に /etc/wsl.conf から既定のユーザーを取得できませんでした。"),
+    ("路径包含不支持的字符或上级目录。", "The path contains unsupported characters or a parent directory reference.", "パスに未対応の文字か親ディレクトリの指定があります。"),
+    ("已有任务在执行，这项操作已进入等待队列。", "A task is running. This operation was queued.", "実行中のタスクがあるため、操作をキューに追加しました。"),
+    ("已有任务在执行，请等当前任务结束再操作。", "Wait for the current task to finish.", "現在のタスクが終了するまでお待ちください。"),
+    ("配置面板已停止。", "Dashboard stopped.", "パネルを停止しました。"),
+    ("无法访问配置面板会话。", "Cannot access the dashboard session.", "パネルのセッションにアクセスできません。"),
+    ("配置面板暂未响应，请稍后重试或停止面板后重新打开。", "Dashboard not responding. Retry later or stop and reopen it.", "パネルが応答しません。後で再試行するか、停止して開き直してください。"),
+    ("CPU 数量须为 1–1024 的整数。", "CPU count must be an integer from 1 to 1024.", "CPU 数は 1～1024 の整数で指定してください。"),
     ("为保护凭据，Hermes 安装不传递代理账号或密码。请使用无认证代理或直连。", "Hermes will not forward proxy credentials. Use a proxy without authentication or a direct connection.", "Hermes はプロキシ認証情報を転送しません。認証不要のプロキシまたは直接接続を使用してください。"),
     ("无法解析 Windows 系统代理。", "Could not resolve the Windows proxy.", "Windows のプロキシを取得できません。"),
     ("请输入 http://、https:// 或 socks5:// 地址。", "Enter an http://, https:// or socks5:// address.", "http://、https:// または socks5:// のアドレスを入力してください。"),
@@ -310,7 +324,7 @@ pub fn notice(message: &str) -> String {
 }
 
 /// Keep each UI message independent of the language active on a worker thread.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Feedback(pub [String; 3]);
 
 impl Feedback {
@@ -342,6 +356,33 @@ impl From<Feedback> for crate::Localized {
 pub fn render_notice(language: u8, message: &str) -> String {
     if language == 0 { return message.to_owned(); }
     let ja = language == 2;
+    if let Some(error) = message.strip_prefix("任务记录不可用：") {
+        return render(language, "task.journal_unavailable", &[("error", error)]);
+    }
+    if let Some((result, error)) = message.split_once("\n更新临时归档记录失败：") {
+        let warning = if ja { "一時アーカイブの記録を更新できません：" } else { "Could not update temporary archive record: " };
+        return format!("{}\n{warning}{error}", render_notice(language, result));
+    }
+    if let Some((path, status)) = message.strip_prefix("已用 ").and_then(|s| s.rsplit_once(" 向 VS Code 发出连接请求")) {
+        return format!("{path} · {}", render_notice(language, &format!("已向 VS Code 发出连接请求{status}")));
+    }
+    if let Some((name, original)) = message.strip_prefix('「')
+        .and_then(|s| s.strip_suffix("」仍保留，请核对文件与默认用户。"))
+        .and_then(|s| s.split_once("」已在新位置通过启动校验。原实例「")) {
+        return if ja { format!("「{name}」の起動を確認しました。「{original}」は保持されています。ファイルと既定のユーザーを確認してください。") }
+            else { format!("Verified startup of {name} at the new location. Kept {original}. Check files and the default user.") };
+    }
+    for (prefix, suffix, en, jp) in [
+        ("发行版中不存在用户「", "」。", "User {} does not exist in this distribution.", "ユーザー「{}」が存在しません。"),
+        ("写入后读回的用户是「", "」，与预期不一致。", "Unexpected user after saving: {}", "保存後のユーザー「{}」が指定と異なります。"),
+        ("暂时无法确认「", "」是否已启动。请刷新查看实时状态。", "Could not confirm startup of {}. Refresh to check.", "「{}」の起動を確認できません。更新してください。"),
+        ("暂时无法确认「", "」是否已停止。请刷新查看实时状态。", "Could not confirm shutdown of {}. Refresh to check.", "「{}」の停止を確認できません。更新してください。"),
+        ("队列已满，最多可保存 ", " 项（含正在执行的队首任务）。", "Queue full. Limit: {} tasks including the running task.", "キューは実行中を含めて最大 {} 件です。"),
+    ] {
+        if let Some(value) = message.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) {
+            return (if ja { jp } else { en }).replace("{}", value);
+        }
+    }
     if let Some(path) = message.strip_suffix(" · 当前使用 WSL 默认资源设置。") {
         return format!("{path} · {}", if ja { "WSL の既定値を使用中" } else { "Using WSL resource defaults" });
     }
@@ -715,6 +756,14 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_results_preserve_paths_and_warnings() {
+        let message = Feedback::raw("「Test」已作为 WSL 2 新发行版注册，并已通过启动校验。\n更新临时归档记录失败：IO");
+        assert!(message.0[1].contains("Registered") && message.0[1].ends_with("IO"));
+        assert!(message.0[2].contains("一時アーカイブ"));
+        assert!(render_notice(1, "已用 C:/Code.exe 向 VS Code 发出连接请求，WSL 扩展已安装。").starts_with("C:/Code.exe · Connection"));
+    }
 
     #[test]
     fn feedback_retains_all_languages() {

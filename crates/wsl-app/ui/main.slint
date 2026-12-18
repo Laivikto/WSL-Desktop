@@ -159,6 +159,9 @@ export component Dashboard inherits Window {
     in property <string> temporary-data-path;
     in property <string> log-view-title;
     in property <string> log-view-text;
+    in property <Localized> log-empty-text;
+    in property <string> panel-port;
+    in property <string> unregistering;
     in property <string> log-view-offset;
     in property <bool> log-view-busy;
     in property <bool> log-view-has-older;
@@ -224,6 +227,7 @@ export component Dashboard inherits Window {
     out property <string> home-notice: root.localize(root.home-notice-text);
     in-out property <bool> home-error;
     in-out property <bool> home-loading;
+    pure callback size-preview(string) -> string;
     pure callback same-name(string, string) -> bool;
     public pure function available(name: string) -> bool {
         return !(root.hermes-busy && root.same-name(name, "Hermes-Agent"))
@@ -422,7 +426,7 @@ export component Dashboard inherits Window {
                     edited(value) => { root.query-changed(value); }
                 }
                 if root.page == 0 : Button {
-                    text: @tr("↻  刷新"); height: 36px; enabled: !root.busy;
+                    text: @tr("↻  刷新"); height: 36px; enabled: !root.light-busy;
                     clicked => { root.refresh(); }
                 }
                 if root.page == 4 : Button { text: @tr("刷新记录"); height: 36px; clicked => { root.refresh-tasks(); } }
@@ -432,9 +436,10 @@ export component Dashboard inherits Window {
             if root.page == 0 : VerticalLayout {
                 spacing: 12px;
 
-                if root.home-notice != "" : Text {
-                    text: root.home-notice; wrap: word-wrap; font-size: 13px;
-                    color: root.home-error ? root.danger : root.ink;
+                if root.home-notice != "" : HorizontalLayout {
+                    Text { text: root.home-notice; wrap: word-wrap; font-size: 13px;
+                        color: root.home-error ? root.danger : root.ink; horizontal-stretch: 1; }
+                    Button { text: "×"; clicked => { root.home-notice-text = { zh: "", en: "", ja: "" }; root.home-error = false; } }
                 }
                 if root.failed || root.home-loading || (root.distros.length == 0 && root.home-notice == "") : Rectangle {
                     border-radius: 10px;
@@ -863,7 +868,11 @@ export component Dashboard inherits Window {
                             Button { text: @tr("查看当前设置"); enabled: root.available(""); clicked => { root.manage(0, "", "", "", ""); } }
                             Button { text: @tr("保存资源设置"); enabled: root.available(""); clicked => { root.manage(1, "", cpu.text, mem.text, swap.text); } }
                         }
-                        Text { text: @tr("留空保留原设置。容量默认使用 GiB，也可填写 1536 MB。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
+                        Text { text: @tr("留空保留原设置，输入 default 恢复默认。容量默认 GiB，支持 MB 和 TB，小数向上取整到 MiB。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
+                        if root.size-preview(root.mem-value) != "" || root.size-preview(root.swap-value) != "" : Text {
+                            text: "memory = " + root.size-preview(root.mem-value) + "     swap = " + root.size-preview(root.swap-value);
+                            color: root.muted; font-size: 12px;
+                        }
                         Text { text: @tr("发行版磁盘 · 移动和扩容前请先备份"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
                             spacing: 8px;
@@ -898,7 +907,7 @@ export component Dashboard inherits Window {
                                 horizontal-stretch: 1;
                                 placeholder-text: @tr("可选：自定义 Code.exe 完整路径，留空则自动查找");
                             }
-                            Button { text: @tr("选 Code.exe…"); enabled: root.available(root.management-name) && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
+                            Button { text: @tr("选 Code.exe…"); enabled: !root.light-busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
                             Button {
                                 text: @tr("用自定义路径打开");
                                 enabled: root.available(root.management-name) && root.vscode-path != "" && root.management-name != "";
@@ -982,6 +991,7 @@ export component Dashboard inherits Window {
                                     Button { text: @tr("安装 Hermes"); enabled: root.can-queue && !root.hermes-busy; clicked => { root.confirm-hermes-install = true; } }
                                 }
                                 if root.confirm-hermes-install : VerticalLayout {
+                                    if root.proxy-mode != 0 : Text { text: @tr("使用 NAT 时，WSL 可能无法连接 Windows 上的 localhost 代理。"); wrap: word-wrap; color: root.muted; }
                                     spacing: 8px;
                                     Text { text: @tr("将下载并运行 Nous Research 的官方安装程序，安装到 Hermes-Agent 中当前的 Linux 用户。"); color: root.warn; wrap: word-wrap; font-size: 12px; }
                                     HorizontalLayout {
@@ -995,10 +1005,14 @@ export component Dashboard inherits Window {
                                     Button { text: @tr("打开配置面板"); primary: true; enabled: root.available("Hermes-Agent") && !root.hermes-busy; clicked => { root.hermes-action(1); } }
                                     Button { text: @tr("打开专用终端"); enabled: root.available("Hermes-Agent") && !root.hermes-busy; clicked => { root.manage(9, "", "", "", ""); } }
                                 }
+                                if root.panel-port != "" : HorizontalLayout {
+                                    Text { text: @tr("退出应用时面板将停止。端口 ") + root.panel-port; color: root.muted; wrap: word-wrap; }
+                                    Button { text: @tr("停止面板"); enabled: !root.hermes-busy; clicked => { root.hermes-action(2); } }
+                                }
                                 if root.hermes-message != "" : Text { text: root.hermes-message; color: root.ink; wrap: word-wrap; font-size: 12px; }
                             }
                         }
-                        Button { text: @tr("刷新发行版列表"); enabled: !root.busy; clicked => { root.return-to-instances(); } }
+                        Button { text: @tr("刷新发行版列表"); enabled: !root.light-busy; clicked => { root.return-to-instances(); } }
                     }
                 }
             }
@@ -1327,7 +1341,7 @@ export component Dashboard inherits Window {
                                 viewport-width: self.width;
                                 Text {
                                     width: parent.width - 12px;
-                                    text: root.log-view-text; color: root.ink; font-size: 11px;
+                                    text: root.log-view-text == "" ? root.localize(root.log-empty-text) : root.log-view-text; color: root.ink; font-size: 11px;
                                     font-family: "Consolas"; wrap: char-wrap;
                                 }
                             }
@@ -1413,7 +1427,7 @@ export component Dashboard inherits Window {
                             Text { text: @tr("终止 WSL 虚拟机并结束所有正在运行的发行版（wsl --shutdown）"); color: root.muted; font-size: 12px; wrap: word-wrap; }
                         }
                         if root.pending-shutdown : Button { text: @tr("取消"); enabled: !root.busy; clicked => { root.pending-shutdown = false; } }
-                        Button { text: root.pending-shutdown ? @tr("确认全部关闭") : @tr("全部关闭"); height: 34px; enabled: !root.busy; clicked => { if root.pending-shutdown { root.shutdown(); root.pending-shutdown = false; } else { root.pending-shutdown = true; } } }
+                        Button { text: root.pending-shutdown ? @tr("确认全部关闭") : @tr("全部关闭"); height: 34px; enabled: !root.busy && !root.light-busy && !root.hermes-busy && root.queued-tasks.length == 0; clicked => { if root.pending-shutdown { root.shutdown(); root.pending-shutdown = false; } else { root.pending-shutdown = true; } } }
                     }
                 }
 

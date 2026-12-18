@@ -133,6 +133,7 @@ pub fn save(data: &Path, folder: &str, retention: &str, interval: &str, max_byte
     settings.level = level;
     settings.persist(data)?;
     if let Ok(mut cached) = WRITE_SETTINGS.lock() { *cached = None; }
+    drop(_guard);
     let history = if copy_history && previous != settings.folder {
         Some(copy_log_history(&previous, &settings.folder))
     } else {
@@ -399,11 +400,13 @@ pub fn read_page(data: &Path, filename: &str, end: Option<u64>) -> Result<Option
     Ok(Some(LogPage { filename: selected, text, offset: start, has_older: start > 0 || older_file }))
 }
 
-fn settings_lock(data: &Path) -> Result<File, String> {
+fn settings_lock(data: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()>), String> {
+    static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
+    let writer = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(data.join("logging.lock")).map_err(error_text)?;
-    guard.try_lock().map_err(error_text)?;
-    Ok(guard)
+    lock_writer(&guard).map_err(error_text)?;
+    Ok((guard, writer))
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {
@@ -412,6 +415,19 @@ fn error_text(error: impl std::fmt::Display) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_retry_transient_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = File::create(dir.path().join("logging.lock")).unwrap();
+        other.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(other);
+        });
+        let _held = settings_lock(dir.path()).unwrap();
+        release.join().unwrap();
+    }
+
     #[test]
     fn concurrent_daily_writes_are_complete() {
         let dir = tempfile::tempdir().unwrap();

@@ -620,8 +620,17 @@ msgstr "Maximum"
 msgid "请选择发行版"
 msgstr "Select a distribution"
 
-msgid "留空保留原设置。容量默认使用 GiB，也可填写 1536 MB。"
-msgstr "Leave fields blank to keep current settings. Sizes default to GiB. You can also enter 1536 MB."
+msgid "留空保留原设置，输入 default 恢复默认。容量默认 GiB，支持 MB 和 TB，小数向上取整到 MiB。"
+msgstr "Leave blank to keep or enter default to reset. Sizes default to GiB. MB and TB are supported. Fractions round up to a whole MiB."
+
+msgid "停止面板"
+msgstr "Stop panel"
+
+msgid "退出应用时面板将停止。端口 "
+msgstr "The panel stops when the app exits. Port "
+
+msgid "使用 NAT 时，WSL 可能无法连接 Windows 上的 localhost 代理。"
+msgstr "In NAT mode WSL may not reach a Windows localhost proxy."
 
 msgid "暂无发行版"
 msgstr "No distributions installed"

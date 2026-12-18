@@ -620,8 +620,17 @@ msgstr "最高"
 msgid "请选择发行版"
 msgstr "ディストリビューションを選択"
 
-msgid "留空保留原设置。容量默认使用 GiB，也可填写 1536 MB。"
-msgstr "空欄の設定は保持されます。既定の単位は GiB です。1536 MB なども指定できます。"
+msgid "留空保留原设置，输入 default 恢复默认。容量默认 GiB，支持 MB 和 TB，小数向上取整到 MiB。"
+msgstr "空欄は保持、default で初期値に戻します。既定は GiB。MB、TB にも対応し、端数は MiB 単位で切り上げます。"
+
+msgid "停止面板"
+msgstr "パネルを停止"
+
+msgid "退出应用时面板将停止。端口 "
+msgstr "アプリ終了時にパネルも停止します。ポート "
+
+msgid "使用 NAT 时，WSL 可能无法连接 Windows 上的 localhost 代理。"
+msgstr "NAT モードでは Windows の localhost プロキシに接続できない場合があります。"
 
 msgid "暂无发行版"
 msgstr "ディストリビューションはありません"

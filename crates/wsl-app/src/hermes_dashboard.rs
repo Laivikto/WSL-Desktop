@@ -12,17 +12,46 @@ pub struct Session {
     port: u16,
 }
 
+pub fn active_port(session: &Mutex<Option<Session>>) -> String {
+    session.lock().ok().and_then(|mut slot| {
+        let active = slot.as_mut()?;
+        active.child.try_wait().ok()?.is_none().then(|| active.port.to_string())
+    }).unwrap_or_default()
+}
+
+pub fn stop(session: &Mutex<Option<Session>>) -> Result<String, String> {
+    let active = session.lock().map_err(|_| "无法访问配置面板会话。")?.take();
+    if let Some(mut active) = active { active.child.stop(); }
+    Ok("配置面板已停止。".into())
+}
+
 pub fn open(session: &Mutex<Option<Session>>) -> Result<String, String> {
     // Reuse a healthy panel without holding the lock during the wait below.
     {
         let mut slot = session.lock().map_err(|_| "无法访问配置面板会话。")?;
         if let Some(active) = slot.as_mut() {
-            if active.child.try_wait().is_ok_and(|status| status.is_none()) && ready(active.port) {
-                return show(active.port);
+            if active.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                let port = active.port;
+                drop(slot);
+                if ready(port) { return show(port); }
+                thread::sleep(Duration::from_millis(300));
+                if ready(port) { return show(port); }
+                return Err("配置面板暂未响应，请稍后重试或停止面板后重新打开。".into());
             }
         }
         slot.take();
     }
+    for attempt in 0..3 {
+        match launch(session) {
+            Err(error) if attempt < 2 && ["address already in use", "errno 98", "eaddrinuse"]
+                .iter().any(|marker| error.to_ascii_lowercase().contains(marker)) => continue,
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn launch(session: &Mutex<Option<Session>>) -> Result<String, String> {
     let chosen = port().map_err(|error| format!("无法分配 Hermes 本地端口：{error}"))?;
     let (child, diagnostics) = wsl_core::hermes::dashboard(chosen)?;
     let mut active = Session { child, diagnostics, port: chosen };

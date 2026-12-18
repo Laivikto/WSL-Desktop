@@ -102,8 +102,10 @@ fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
     line.push(b'\n');
     let path = folder.join(format!("mcp-audit-{}.jsonl", now.format("%Y-%m-%d")));
     let _writer = AUDIT_WRITE.lock().unwrap_or_else(|error| error.into_inner());
-    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
-    crate::logging::lock_writer(&file)?;
+    let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(folder.join(".wsl-desktop-mcp-audit.lock"))?;
+    crate::logging::lock_writer(&guard)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
     file.sync_data()
 }
@@ -207,6 +209,7 @@ mod tests {
                 });
             }
         });
+        assert!(folder.join(".wsl-desktop-mcp-audit.lock").exists());
         let mut ids = Vec::new();
         for entry in std::fs::read_dir(folder).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();

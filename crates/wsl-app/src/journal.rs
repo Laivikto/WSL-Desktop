@@ -151,10 +151,10 @@ pub fn recorded(folder: &Path) -> Result<Vec<Value>, String> {
     read(&folder.join("tasks.json"))
 }
 
-pub fn inspect_pending(folder: &Path, id: &str) -> Result<i18n::Feedback, String> {
-    let records = snapshot(folder)?;
+pub fn inspect_pending(folder: &Path, id: &str) -> Result<i18n::Feedback, i18n::Feedback> {
+    let records = snapshot(folder).map_err(|error| i18n::Feedback::raw(&error))?;
     let record = records.iter().find(|row| row["id"] == id && row["status"] == INTERRUPTED)
-        .ok_or_else(|| i18n::t("task.record_missing", &[]))?;
+        .ok_or_else(|| i18n::Feedback::key("task.record_missing", &[]))?;
     let context = &record["context"];
     let instance = context["instance"].as_str().filter(|name| !name.is_empty());
     let target = context["target"].as_str().filter(|path| !path.is_empty()).map(Path::new);
@@ -163,11 +163,13 @@ pub fn inspect_pending(folder: &Path, id: &str) -> Result<i18n::Feedback, String
         match wsl_core::distributions() {
             Ok(rows) => match rows.iter().find(|row| row.name.eq_ignore_ascii_case(name)) {
                 Some(row) => {
-                    let version = row.version.map_or_else(
-                        || i18n::t("task.version_unknown", &[]),
-                        |v| format!("WSL {v}"),
-                    );
-                    evidence.push(i18n::Feedback::key("task.registered", &[("name", name), ("version", &version)]));
+                    evidence.push(i18n::Feedback::new(|lang| {
+                        let version = row.version.map_or_else(
+                            || i18n::render(lang, "task.version_unknown", &[]),
+                            |v| format!("WSL {v}"),
+                        );
+                        i18n::render(lang, "task.registered", &[("name", name), ("version", &version)])
+                    }));
                     #[cfg(windows)]
                     if context["directory"] == true {
                         if let Ok(registered) = wsl_core::registered_only() {
@@ -199,7 +201,7 @@ pub fn inspect_pending(folder: &Path, id: &str) -> Result<i18n::Feedback, String
                 &[("path", &shown), ("error", &error.to_string())])),
         }
     }
-    if evidence.is_empty() { return Err(i18n::t("task.old_record", &[])); }
+    if evidence.is_empty() { return Err(i18n::Feedback::key("task.old_record", &[])); }
     if let Some(notice) = record["scratch_notice"].as_str() {
         evidence.push(i18n::Feedback::raw(notice));
     }
@@ -227,7 +229,7 @@ fn read(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {
-    i18n::t("task.journal_unavailable", &[("error", &error.to_string())])
+    i18n::render(0, "task.journal_unavailable", &[("error", &error.to_string())])
 }
 
 #[cfg(test)]
