@@ -1,13 +1,14 @@
-use std::{io::Read, path::PathBuf, process::{Command, Stdio}, thread, time::{Duration, Instant}};
+use std::{io::Read, path::PathBuf, process::{Command, Stdio}, sync::Arc, thread, time::{Duration, Instant}};
 
 mod management;
 mod managed_child;
-pub use managed_child::ManagedChild;
+pub use managed_child::{CancelToken, ManagedChild, WaitOutcome};
+use managed_child::{AutoResetEvent, StreamWait};
 mod archive;
 pub mod hermes;
 pub use archive::{TaskProgress, TaskReporter};
 pub use management::{
-    detected_editors, disk_snapshot, disk_snapshot_for, editor_display_name,
+    detected_editors, disk_snapshot, disk_snapshot_for, editor_display_name, format_bytes,
     format_wsl2_advanced, manage, read_wsl2_config, resource_mib, vhdx_sizes, CompactMode,
     DiskSnapshot, EditorInfo, Management, RootUsage, VhdxSize, Wsl2Config,
 };
@@ -37,32 +38,10 @@ pub struct DistroSystem {
 #[derive(Clone, Copy)]
 pub enum Action {
     Start,
-    Install,
     OpenTerminal,
     Stop,
     Shutdown,
     Restart,
-    OpenFiles,
-}
-
-/// Install an online distribution, optionally at a chosen location.
-///
-/// `wsl --install --location` needs a directory that does not exist yet, which
-/// matches how WSL itself creates the registration folder.
-pub fn install_online(name: &str, location: Option<&str>) -> Result<(), String> {
-    install_online_with_progress(name, location, &|_| {})
-}
-
-/// Install an online distribution, reporting progress lines as they arrive.
-///
-/// The callback receives each parsed sample so the caller can update a progress
-/// bar; it runs on the streaming thread, not the UI thread.
-pub fn install_online_with_progress(
-    name: &str,
-    location: Option<&str>,
-    on_progress: &dyn Fn(InstallProgress),
-) -> Result<(), String> {
-    install_online_cancellable(name, location, on_progress, &|| false)
 }
 
 /// Cancel the local WSL installer client. Registration may continue in WSL.
@@ -70,9 +49,9 @@ pub fn install_online_cancellable(
     name: &str,
     location: Option<&str>,
     on_progress: &dyn Fn(InstallProgress),
-    is_cancelled: &dyn Fn() -> bool,
+    cancelled: &CancelToken,
 ) -> Result<(), String> {
-    if is_cancelled() { return Err("任务已取消，尚未启动 WSL 安装。".into()); }
+    if cancelled.is_cancelled() { return Err("任务已取消，尚未启动 WSL 安装。".into()); }
     if !valid_catalog_id(name) { return Err("在线发行版名称无效。".into()); }
     let timeout = Duration::from_secs(1800);
     let mut arguments = vec!["--install", "--distribution", name, "--no-launch"];
@@ -94,25 +73,36 @@ pub fn install_online_cancellable(
         chosen_location = Some(location);
     }
     if let Some(location) = chosen_location { arguments.push(location); }
-    if is_cancelled() { return Err("任务已取消，尚未启动 WSL 安装。".into()); }
-    run_wsl_streaming(&arguments, timeout, &|line| on_progress(parse_install_progress(line)), is_cancelled)?;
+    if cancelled.is_cancelled() { return Err("任务已取消，尚未启动 WSL 安装。".into()); }
+    run_wsl_streaming(&arguments, timeout, &|line| on_progress(parse_install_progress(line)), cancelled)?;
     Ok(())
 }
 
-fn system_program(name: &str) -> PathBuf {
+pub fn system_program(name: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        // `explorer.exe` lives in the Windows root, not in System32; every
-        // other helper this crate starts is a System32 tool.
         if name.eq_ignore_ascii_case("explorer.exe") {
             PathBuf::from(root).join(name)
+        } else if name.eq_ignore_ascii_case("powershell.exe") {
+            PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0").join(name)
         } else {
             PathBuf::from(root).join("System32").join(name)
         }
     }
     #[cfg(not(windows))]
     PathBuf::from(name)
+}
+
+pub fn lock_file_with_backoff(file: &std::fs::File) -> std::io::Result<()> {
+    for delay in [5, 10, 20, 40, 80, 160, 320] {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(delay)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    file.try_lock().map_err(Into::into)
 }
 
 fn decode(bytes: &[u8]) -> String {
@@ -222,44 +212,53 @@ fn stream_fragments(pending: &mut Vec<u8>, utf16: bool, final_chunk: bool) -> Ve
     result
 }
 
-/// Run a WSL command while streaming its output, reporting progress as it goes.
-///
-/// `--install` prints a spinner and a percentage on stdout that changes in
-/// place using carriage returns, so the stream is split on both `\r` and `\n`.
-/// Each fragment is passed to `on_line`, which may report progress. The complete
-/// output is still returned so the existing error classification keeps working.
-fn run_wsl_streaming(
-    args: &[&str],
-    timeout: Duration,
-    on_line: &dyn Fn(&str),
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    run_wsl_streaming_inner(args, timeout, on_line, is_cancelled)
+fn classify_wsl_failure(status: std::process::ExitStatus, out: &str, err: &str) -> String {
+    let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+    if detail.contains("/E_ACCESSDENIED") {
+        return format!("当前启动环境无法访问 WSL。请从资源管理器直接打开 WSL Desktop，或在 Windows 终端运行 wsl -l -v 核对。\n\n{detail}");
+    }
+    if detail.contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED")
+        || detail.to_ascii_lowercase().contains("0x8007019e")
+        || status.code() == Some(0x8007019e_u32 as i32)
+    {
+        return format!("Windows 的 WSL 可选组件尚未启用。请在「启用或关闭 Windows 功能」中检查「适用于 Linux 的 Windows 子系统」。\n\n{detail}");
+    }
+    if detail.contains("WSL_E_WSL_NOT_INSTALLED") {
+        return format!("系统尚未安装 WSL。请在 Windows 终端运行 wsl --status 核对。\n\n{detail}");
+    }
+    format!("WSL 命令失败（{}）\n{detail}", status.code().unwrap_or(-1))
 }
 
-/// Stream a WSL command's output, calling `on_line` for each fragment.
-///
-/// The pipe is drained on a separate thread, but that thread only forwards
-/// fragments through a channel. `on_line` is therefore invoked on *this* thread,
-/// which keeps the callback free of `Send`/`Sync` requirements and lets callers
-/// capture ordinary single-threaded state.
-fn run_wsl_streaming_inner(
-    args: &[&str],
-    timeout: Duration,
-    on_line: &dyn Fn(&str),
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<String, String> {
-    let mut child = ManagedChild::spawn(&mut background_wsl(args)).map_err(|error| {
+fn spawn_wsl(args: &[&str]) -> Result<ManagedChild, String> {
+    ManagedChild::spawn(&mut background_wsl(args)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             "未找到 wsl.exe。请在 Windows 终端运行 wsl --status 检查 WSL 安装情况。".into()
         } else {
             format!("无法启动 wsl.exe：{error}")
         }
-    })?;
+    })
+}
 
+/// Stream a WSL command's output, calling `on_line` for each fragment.
+///
+/// `--install` prints a spinner and a percentage on stdout that changes in
+/// place using carriage returns, so the stream is split on both `\r` and `\n`.
+/// The pipe is drained on a separate thread, but that thread only forwards
+/// fragments through a channel. `on_line` is therefore invoked on *this* thread,
+/// which keeps the callback free of `Send`/`Sync` requirements and lets callers
+/// capture ordinary single-threaded state.
+fn run_wsl_streaming(
+    args: &[&str],
+    timeout: Duration,
+    on_line: &dyn Fn(&str),
+    cancelled: &CancelToken,
+) -> Result<String, String> {
+    let mut child = spawn_wsl(args)?;
     let stdout_pipe = child.take_stdout().unwrap();
     let stderr_pipe = child.take_stderr().unwrap();
     let (line_sender, line_receiver) = std::sync::mpsc::channel::<String>();
+    let line_event = AutoResetEvent::new().map(Arc::new);
+    let signal_line = line_event.as_ref().map(Arc::clone);
 
     // Drains stdout, forwarding each carriage-return/newline delimited fragment.
     let stdout = thread::spawn(move || {
@@ -268,6 +267,13 @@ fn run_wsl_streaming_inner(
         let mut fragment = Vec::new();
         let mut encoding = None;
         let mut buffer = [0; 4096];
+        let emit = |line: String| {
+            if line_sender.send(line).is_ok() {
+                if let Some(ev) = &signal_line {
+                    ev.signal();
+                }
+            }
+        };
         while let Ok(size) = std::io::Read::read(&mut reader, &mut buffer) {
             if size == 0 { break; }
             fragment.extend_from_slice(&buffer[..size]);
@@ -275,63 +281,52 @@ fn run_wsl_streaming_inner(
                 encoding = stream_encoding(&fragment, false);
             }
             if let Some(utf16) = encoding {
-                for line in stream_fragments(&mut fragment, utf16, false) { let _ = line_sender.send(line); }
+                for line in stream_fragments(&mut fragment, utf16, false) { emit(line); }
                 trim_stream_tail(&mut fragment, utf16);
             }
             all.extend_from_slice(&buffer[..size]);
             if let Some(utf16) = encoding { trim_stream_tail(&mut all, utf16); }
         }
         let utf16 = encoding.or_else(|| stream_encoding(&fragment, true)).unwrap_or(false);
-        for line in stream_fragments(&mut fragment, utf16, true) { let _ = line_sender.send(line); }
+        for line in stream_fragments(&mut fragment, utf16, true) { emit(line); }
         decode_as(&all, utf16)
     });
     let stderr = thread::spawn(move || read_tail(stderr_pipe));
 
     let started = Instant::now();
     loop {
-        // Deliver any progress fragments produced so far, on this thread.
         while let Ok(line) = line_receiver.try_recv() {
             on_line(&line);
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match child.wait_stream(remaining, Some(cancelled), line_event.as_deref()) {
+            Ok(StreamWait::Signaled) => continue,
+            Ok(StreamWait::Exited(status)) => {
                 let out = stdout.join().unwrap_or_default();
-                // Joining the reader first ensures its final fragments are queued.
                 while let Ok(line) = line_receiver.try_recv() {
                     on_line(&line);
                 }
                 let err = stderr.join().unwrap_or_default();
                 if status.success() { return Ok(out); }
-                let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
-                if detail.contains("/E_ACCESSDENIED") {
-                    return Err(format!("当前启动环境无法访问 WSL。请从资源管理器直接打开 WSL Desktop，或在 Windows 终端运行 wsl -l -v 核对。\n\n{detail}"));
-                }
-                if detail.contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED")
-                    || detail.to_ascii_lowercase().contains("0x8007019e")
-                    || status.code() == Some(0x8007019e_u32 as i32)
-                {
-                    return Err(format!("Windows 的 WSL 可选组件尚未启用。请在「启用或关闭 Windows 功能」中检查「适用于 Linux 的 Windows 子系统」。\n\n{detail}"));
-                }
-                if detail.contains("WSL_E_WSL_NOT_INSTALLED") {
-                    return Err(format!("系统尚未安装 WSL。请在 Windows 终端运行 wsl --status 核对。\n\n{detail}"));
-                }
-                return Err(format!("WSL 命令失败（{}）\n{detail}", status.code().unwrap_or(-1)));
+                return Err(classify_wsl_failure(status, &out, &err));
             }
-            Ok(None) if is_cancelled() => {
+            Ok(StreamWait::Cancelled) => {
                 child.stop();
                 let _ = stdout.join();
                 let _ = stderr.join();
                 return Err("已请求停止安装，暂时无法确认 WSL 是否已完成注册。请在任务中心核对。".into());
             }
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(40)),
-            result => {
+            Ok(StreamWait::TimedOut) => {
                 child.stop();
                 let _ = stdout.join();
                 let _ = stderr.join();
-                return Err(match result {
-                    Err(e) => format!("无法读取 WSL 命令状态：{e}"),
-                    _ => "等待 WSL 响应超时。".into(),
-                });
+                return Err("等待 WSL 响应超时。".into());
+            }
+            Err(e) => {
+                child.stop();
+                let _ = stdout.join();
+                let _ = stderr.join();
+                return Err(format!("无法读取 WSL 命令状态：{e}"));
             }
         }
     }
@@ -454,60 +449,40 @@ fn run_wsl_inner(
     args: &[&str],
     timeout: Duration,
     interrupted: &mut bool,
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
+    cancelled: Option<&CancelToken>,
 ) -> Result<String, String> {
-    use std::sync::atomic::Ordering;
-    let mut child = ManagedChild::spawn(&mut background_wsl(args)).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "未找到 wsl.exe。请在 Windows 终端运行 wsl --status 检查 WSL 安装情况。".into()
-            } else {
-                format!("无法启动 wsl.exe：{error}")
-            }
-        })?;
+    let mut child = spawn_wsl(args)?;
     let out_pipe = child.take_stdout().unwrap();
     let err_pipe = child.take_stderr().unwrap();
     let stdout = thread::spawn(move || read_tail(out_pipe));
     let stderr = thread::spawn(move || read_tail(err_pipe));
-    let started = Instant::now();
-    loop {
-        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+    match child.wait_exit(timeout, cancelled) {
+        Ok(WaitOutcome::Exited(status)) => {
+            let out = stdout.join().unwrap_or_default();
+            let err = stderr.join().unwrap_or_default();
+            if status.success() { return Ok(out); }
+            Err(classify_wsl_failure(status, &out, &err))
+        }
+        Ok(WaitOutcome::Cancelled) => {
             *interrupted = true;
             child.stop();
             let _ = stdout.join();
             let _ = stderr.join();
-            return Err("任务已取消，已中断当前操作。".into());
+            Err("任务已取消，已中断当前操作。".into())
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = stdout.join().unwrap_or_default();
-                let err = stderr.join().unwrap_or_default();
-                if status.success() { return Ok(out); }
-                let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
-                if detail.contains("/E_ACCESSDENIED") {
-                    return Err(format!("当前启动环境无法访问 WSL。请从资源管理器直接打开 WSL Desktop，或在 Windows 终端运行 wsl -l -v 核对。\n\n{detail}"));
-                }
-                if detail.contains("WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED")
-                    || detail.to_ascii_lowercase().contains("0x8007019e")
-                    || status.code() == Some(0x8007019e_u32 as i32)
-                {
-                    return Err(format!("Windows 的 WSL 可选组件尚未启用。请在「启用或关闭 Windows 功能」中检查「适用于 Linux 的 Windows 子系统」。\n\n{detail}"));
-                }
-                if detail.contains("WSL_E_WSL_NOT_INSTALLED") {
-                    return Err(format!("系统尚未安装 WSL。请在 Windows 终端运行 wsl --status 核对。\n\n{detail}"));
-                }
-                return Err(format!("WSL 命令失败（{}）\n{detail}", status.code().unwrap_or(-1)));
-            }
-            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(40)),
-            result => {
-                *interrupted = true;
-                child.stop();
-                let _ = stdout.join();
-                let _ = stderr.join();
-                return Err(match result {
-                    Err(e) => format!("无法读取 WSL 命令状态：{e}"),
-                    _ => "等待 WSL 响应超时。".into(),
-                });
-            }
+        Ok(WaitOutcome::TimedOut) => {
+            *interrupted = true;
+            child.stop();
+            let _ = stdout.join();
+            let _ = stderr.join();
+            Err("等待 WSL 响应超时。".into())
+        }
+        Err(e) => {
+            *interrupted = true;
+            child.stop();
+            let _ = stdout.join();
+            let _ = stderr.join();
+            Err(format!("无法读取 WSL 命令状态：{e}"))
         }
     }
 }
@@ -622,13 +597,58 @@ fn disk_file_sizes(version: Option<u8>, base_path: Option<&str>) -> (Option<u64>
 
 /// Query WSL without starting or changing any distribution.
 pub fn environment_report() -> [(&'static str, Result<String, String>); 2] {
-    [
-        ("--version", run_wsl(&["--version"])),
-        ("--status", run_wsl(&["--status"])),
-    ]
+    thread::scope(|scope| {
+        let version = scope.spawn(|| run_wsl(&["--version"]));
+        let status = scope.spawn(|| run_wsl(&["--status"]));
+        [
+            ("--version", version.join().unwrap_or_else(|_| Err("检查线程异常退出。".into()))),
+            ("--status", status.join().unwrap_or_else(|_| Err("检查线程异常退出。".into()))),
+        ]
+    })
+}
+
+pub fn is_distro_running(name: &str) -> Result<bool, String> {
+    let target = name.trim();
+    if !valid_instance_name(target) {
+        return Err("发行版名称无效。".into());
+    }
+    let running = match run_wsl(&["--list", "--running", "--quiet"]) {
+        Err(err) if err.contains("WSL_E_DISTRO_NOT_FOUND") => return Ok(false),
+        result => result?,
+    };
+    let found = names(&running).any(|line| line.eq_ignore_ascii_case(target));
+    Ok(found)
 }
 
 pub fn distributions() -> Result<Vec<Distribution>, String> {
+    #[cfg(windows)]
+    if let Ok(mut rows) = registered_from_registry() {
+        if !rows.is_empty() {
+            let running = match run_wsl(&["--list", "--running", "--quiet"]) {
+                Err(err) if err.contains("WSL_E_DISTRO_NOT_FOUND") => Some(String::new()),
+                result => Some(result?),
+            };
+            let verbose = if rows.iter().any(|row| row.version.is_none()) {
+                run_wsl(&["--list", "--verbose"]).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            for row in &mut rows {
+                if row.version.is_none() && !verbose.is_empty() {
+                    let (version, is_default) = listed(&row.name, &verbose);
+                    row.version = version;
+                    if is_default { row.default = true; }
+                }
+                let (vhdx_bytes, vhdx_allocated_bytes) = disk_file_sizes(row.version, row.base_path.as_deref());
+                row.vhdx_bytes = vhdx_bytes;
+                row.vhdx_allocated_bytes = vhdx_allocated_bytes;
+                row.running = running.as_ref().map(|list| names(list).any(|line| line.eq_ignore_ascii_case(&row.name)));
+            }
+            rows.sort_by_key(|row| !row.default);
+            return Ok(rows);
+        }
+    }
+
     let registered = match run_wsl(&["--list", "--quiet"]) {
         Err(err) if err.contains("WSL_E_DISTRO_NOT_FOUND") => return Ok(Vec::new()),
         result => result?,
@@ -665,24 +685,39 @@ pub fn online_distributions() -> Result<Vec<(String, String)>, String> {
     parse_online(&run_wsl(&["--list", "--online"])?)
 }
 
+fn canonical_registered_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    #[cfg(windows)]
+    if let Ok(rows) = registered_from_registry() {
+        if let Some(row) = rows.into_iter().find(|r| r.name.eq_ignore_ascii_case(trimmed)) {
+            return Ok(row.name);
+        }
+    }
+    distributions()?
+        .into_iter()
+        .find(|row| row.name.eq_ignore_ascii_case(trimmed))
+        .map(|row| row.name)
+        .ok_or_else(|| format!("找不到发行版「{trimmed}」。"))
+}
+
 /// Make a registered distribution the default one.
 pub fn set_default(name: &str) -> Result<(), String> {
     if !valid_instance_name(name) {
         return Err("发行版名称无法用于该操作。".into());
     }
-    let exists = distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name.trim()));
-    if !exists { return Err(format!("找不到发行版「{}」。", name.trim())); }
-    run_wsl(&["--set-default", name])?;
-    let confirmed = distributions()?.iter().any(|row| row.default && row.name.eq_ignore_ascii_case(name.trim()));
+    let canonical = canonical_registered_name(name)?;
+    run_wsl(&["--set-default", &canonical])?;
+    #[cfg(windows)]
+    if registered_from_registry()
+        .is_ok_and(|rows| rows.iter().any(|row| row.default && row.name.eq_ignore_ascii_case(&canonical)))
+    {
+        return Ok(());
+    }
+    let confirmed = distributions()?.iter().any(|row| row.default && row.name.eq_ignore_ascii_case(&canonical));
     if !confirmed { return Err("设置命令已完成，但未能确认默认发行版已变更。请刷新后核对。".into()); }
     Ok(())
 }
 
-/// Format the filesystem of a distribution. Requires the instance to be stopped.
-///
-/// WSL exposes no `--format` verb (checked against the `--manage` help text), so
-/// this is intentionally unsupported rather than guessing at an undocumented
-/// command that could destroy data without doing what the user expects.
 /// Unregister (delete) a distribution. The caller must pass the exact name
 /// back, mirroring the confirmation prompt shown in the UI.
 pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
@@ -692,13 +727,18 @@ pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
     if name.trim() != confirmation.trim() {
         return Err("确认名称与发行版名称不一致，已取消注销。".into());
     }
-    let row = distributions()?.into_iter().find(|row| row.name.eq_ignore_ascii_case(name.trim()))
-        .ok_or_else(|| format!("找不到发行版「{}」。", name.trim()))?;
-    if row.running == Some(true) {
-        run_wsl(&["--terminate", &row.name])?;
+    let canonical = canonical_registered_name(name)?;
+    if is_distro_running(&canonical)? {
+        run_wsl(&["--terminate", &canonical])?;
     }
-    run_wsl(&["--unregister", &row.name])?;
-    if distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name.trim())) {
+    run_wsl(&["--unregister", &canonical])?;
+    #[cfg(windows)]
+    if let Ok(rows) = registered_from_registry() {
+        if !rows.iter().any(|row| row.name.eq_ignore_ascii_case(&canonical)) {
+            return Ok(());
+        }
+    }
+    if distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(&canonical)) {
         return Err("注销命令已完成，但发行版仍在列表中。请刷新后核对。".into());
     }
     Ok(())
@@ -708,13 +748,47 @@ pub fn unregister(name: &str, confirmation: &str) -> Result<(), String> {
 ///
 /// Prefers `/etc/wsl.conf`, which is what WSL actually consults at launch.
 pub fn default_user(name: &str) -> Result<Option<String>, String> {
-    if let Some(user) = configured_user(name)? { return Ok(Some(user)); }
-    // Let WSL resolve its own effective default UID when the guest has no override.
-    let user = run_wsl(&["--distribution", name, "--exec", "id", "-un"])?;
-    Ok((!user.trim().is_empty()).then(|| user.trim().to_owned()))
+    if !valid_instance_name(name) { return Err("发行版名称无效。".into()); }
+    let raw = run_wsl(&[
+        "--distribution", name, "--exec", "/bin/sh", "-c",
+        "if [ -r /etc/wsl.conf ]; then printf 'WSLD_CONF\\n'; cat /etc/wsl.conf; elif [ -e /etc/wsl.conf ]; then printf 'WSLD_UNREADABLE\\n'; fi; printf '\\nWSLD_ID\\n'; id -un",
+    ])?;
+    match parse_default_user_probe(&raw) {
+        DefaultUserProbe::Conf(Some(user)) => Ok(Some(user)),
+        DefaultUserProbe::Unreadable => {
+            if let Some(user) = configured_user_root(name)? {
+                return Ok(Some(user));
+            }
+            let id_user = raw.split("WSLD_ID\n").nth(1).map(str::trim).filter(|s| !s.is_empty());
+            Ok(id_user.map(str::to_owned))
+        }
+        DefaultUserProbe::Conf(None) | DefaultUserProbe::Id(None) => Ok(None),
+        DefaultUserProbe::Id(Some(user)) => Ok(Some(user)),
+    }
 }
 
-fn configured_user(name: &str) -> Result<Option<String>, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum DefaultUserProbe {
+    Conf(Option<String>),
+    Unreadable,
+    Id(Option<String>),
+}
+
+fn parse_default_user_probe(raw: &str) -> DefaultUserProbe {
+    let normalised = raw.replace("\r\n", "\n");
+    let (head, id_tail) = normalised.split_once("WSLD_ID\n").unwrap_or((&normalised, ""));
+    if let Some(conf) = head.strip_prefix("WSLD_CONF\n") {
+        if let Some(user) = parse_wsl_conf_user(conf) {
+            return DefaultUserProbe::Conf(Some(user));
+        }
+    } else if head.contains("WSLD_UNREADABLE") {
+        return DefaultUserProbe::Unreadable;
+    }
+    let id_user = id_tail.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned);
+    DefaultUserProbe::Id(id_user)
+}
+
+fn configured_user_root(name: &str) -> Result<Option<String>, String> {
     if !valid_instance_name(name) { return Err("发行版名称无效。".into()); }
     let raw = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
         "if [ -r /etc/wsl.conf ]; then cat /etc/wsl.conf; fi"])?;
@@ -730,31 +804,41 @@ pub fn set_default_user(name: &str, user: &str) -> Result<(), String> {
     if !user.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         return Err("用户名只能包含字母、数字、下划线、连字符和点。".into());
     }
-    let verify = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
-        "id -u -- \"$1\" 2>/dev/null || true", "sh", user])?;
-    if verify.trim().is_empty() { return Err(format!("发行版中不存在用户「{user}」。")); }
-
-    let script = r#"conf=/etc/wsl.conf
-user=__USER__
-if [ ! -f "$conf" ]; then
-  printf '[user]\ndefault=%s\n' "$user" > "$conf"
+    let script = r#"user=$1
+if ! id -u -- "$user" >/dev/null 2>&1; then
+  printf 'WSLD_NO_USER\n'
   exit 0
 fi
-cp "$conf" "$conf.wsl-desktop.bak"
-bom=$(printf '\357\273\277')
-awk -v u="$user" -v bom="$bom" '
-BEGIN { inuser = 0; done = 0 }
-NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
-{ sub(/\r$/, "") }
-tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*([#;].*)?$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
-/^[[:space:]]*\[/ { inuser = 0 }
-inuser && tolower($0) ~ /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }
-{ print }
-END { if (!done) { print ""; print "[user]"; print "default=" u } }
-' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf""#
-        .replace("__USER__", user);
-    run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c", &script])?;
-    match configured_user(name)? {
+conf=/etc/wsl.conf
+if [ ! -f "$conf" ]; then
+  printf '[user]\ndefault=%s\n' "$user" > "$conf"
+else
+  cp "$conf" "$conf.wsl-desktop.bak"
+  bom=$(printf '\357\273\277')
+  awk -v u="$user" -v bom="$bom" '
+  BEGIN { inuser = 0; done = 0 }
+  NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
+  { sub(/\r$/, "") }
+  tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*([#;].*)?$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
+  /^[[:space:]]*\[/ { inuser = 0 }
+  inuser && tolower($0) ~ /^[[:space:]]*default[[:space:]]*=/ { if (!done) { print "default=" u; done = 1 } next }
+  { print }
+  END { if (!done) { print ""; print "[user]"; print "default=" u } }
+  ' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf"
+fi
+printf 'WSLD_CONF\n'
+cat "$conf""#;
+    let output = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c", script, "sh", user])?;
+    parse_set_default_user_output(&output, user)
+}
+
+fn parse_set_default_user_output(output: &str, user: &str) -> Result<(), String> {
+    let normalised = output.replace("\r\n", "\n");
+    if normalised.lines().any(|line| line.trim() == "WSLD_NO_USER") {
+        return Err(format!("发行版中不存在用户「{user}」。"));
+    }
+    let conf = normalised.split_once("WSLD_CONF\n").map(|(_, body)| body).unwrap_or("");
+    match parse_wsl_conf_user(conf) {
         Some(found) if found == user => Ok(()),
         Some(found) => Err(format!("写入后读回的用户是「{found}」，与预期不一致。")),
         None => Err("写入后未能从 /etc/wsl.conf 读到默认用户。".into()),
@@ -810,28 +894,22 @@ pub fn act(name: &str, action: Action) -> Result<(), String> {
     }
     match action {
         Action::Start => { run_wsl(&["--distribution", name, "--exec", "/bin/true"])?; }
-        Action::Install => {
-            install_online(name, None)?;
-        }
         Action::Stop => { run_wsl(&["--terminate", name])?; }
         Action::Shutdown => unreachable!(),
         Action::Restart => {
-            let current = distributions()?.into_iter().find(|row| row.name.eq_ignore_ascii_case(name))
-                .ok_or("未找到发行版。")?;
-            if current.running == Some(true) {
-                run_wsl(&["--terminate", &current.name])?;
+            let canonical = canonical_registered_name(name)?;
+            if is_distro_running(&canonical)? {
+                run_wsl(&["--terminate", &canonical])?;
                 let until = Instant::now() + Duration::from_secs(15);
                 loop {
-                    if distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name) && row.running == Some(false)) {
+                    if !is_distro_running(&canonical)? {
                         break;
                     }
                     if Instant::now() >= until { return Err("发行版尚未确认停止，已取消重启。".into()); }
                     thread::sleep(Duration::from_millis(250));
                 }
-            } else if current.running.is_none() {
-                return Err("无法读取发行版状态，请刷新后重试。".into());
             }
-            run_wsl(&["--distribution", &current.name, "--exec", "/bin/true"])?;
+            run_wsl(&["--distribution", &canonical, "--exec", "/bin/true"])?;
         }
         Action::OpenTerminal => {
             #[cfg(windows)]
@@ -843,10 +921,6 @@ pub fn act(name: &str, action: Action) -> Result<(), String> {
             #[cfg(not(windows))]
             return Err("终端入口需要在 Windows 上运行。".into());
         }
-        Action::OpenFiles => {
-            Command::new(system_program("explorer.exe")).arg(format!(r"\\wsl.localhost\{name}\"))
-                .spawn().map_err(|e| format!("无法打开资源管理器：{e}"))?;
-        }
     }
     Ok(())
 }
@@ -857,7 +931,7 @@ pub fn display_windows_path(path: &str) -> String {
         .unwrap_or(path).to_owned()
 }
 
-fn valid_instance_name(name: &str) -> bool {
+pub fn valid_instance_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-')
         && !name.contains(['\\', '/', '\0', '\r', '\n']) && !matches!(name, "." | "..")
 }
@@ -1056,6 +1130,25 @@ mod tests {
         // Blank lines produce nothing at all, so the UI is not spammed.
         let blank = parse_install_progress("   ");
         assert!(blank.note.is_none() && blank.percent.is_none() && blank.bytes.is_none());
+    }
+
+    #[test]
+    fn parses_combined_default_user_and_set_user_outputs() {
+        assert_eq!(
+            parse_default_user_probe("WSLD_CONF\n[user]\ndefault=alice\n\nWSLD_ID\nroot\n"),
+            DefaultUserProbe::Conf(Some("alice".into()))
+        );
+        assert_eq!(
+            parse_default_user_probe("WSLD_UNREADABLE\n\nWSLD_ID\nbob\n"),
+            DefaultUserProbe::Unreadable
+        );
+        assert_eq!(
+            parse_default_user_probe("\nWSLD_ID\nbob\n"),
+            DefaultUserProbe::Id(Some("bob".into()))
+        );
+        assert!(parse_set_default_user_output("WSLD_NO_USER\n", "alice").unwrap_err().contains("不存在用户"));
+        assert!(parse_set_default_user_output("WSLD_CONF\n[user]\ndefault=alice\n", "alice").is_ok());
+        assert!(parse_set_default_user_output("WSLD_CONF\n[user]\ndefault=bob\n", "alice").unwrap_err().contains("不一致"));
     }
 }
 

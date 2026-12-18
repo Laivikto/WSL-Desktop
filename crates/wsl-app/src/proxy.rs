@@ -3,12 +3,11 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{Read, Write},
-    net::Ipv6Addr,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::Instant,
 };
-use url::Url;
 
 const DEFAULT_TEST_URL: &str = "https://www.microsoft.com/";
 
@@ -27,7 +26,7 @@ impl Profile {
             0 => Ok(None),
             1 => {
                 // Resolve PAC and bypass rules for the pinned installer URL.
-                let mut cmd = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
+                let mut cmd = background(wsl_core::system_program("powershell.exe"));
                 cmd.args(["-NoProfile", "-NonInteractive", "-Command", r#"
                     $ErrorActionPreference = 'Stop'
                     $url = [Uri]'@INSTALL_URL@'
@@ -53,7 +52,7 @@ impl Profile {
         let test_url = parse_test_url(test_url)?;
         let mut profile = Self {
             mode, address: String::new(), username: String::new(), password: String::new(),
-            bypass: String::new(), test_url: test_url.into(),
+            bypass: String::new(), test_url,
         };
         match mode {
             0 | 1 => {}
@@ -122,8 +121,11 @@ impl Profile {
         if !self.password.is_empty() {
             settings["encrypted_password"] = json!(password_blob(self.password.as_bytes(), true)?);
         }
-        serde_json::to_writer(&mut file, &settings)
-            .map_err(|error| error.to_string())?;
+        {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, &settings).map_err(|error| error.to_string())?;
+            writer.flush().map_err(|error| error.to_string())?;
+        }
         file.as_file().sync_all().map_err(|error| error.to_string())?;
         file.persist(data.join("proxy.json")).map_err(|error| error.to_string())?;
         Ok(())
@@ -132,12 +134,12 @@ impl Profile {
     pub fn probe(&self) -> Result<String, String> {
         let started = Instant::now();
         let (mut command, route) = if self.mode == 1 {
-            let mut command = background(system_root().join("WindowsPowerShell/v1.0/powershell.exe"));
+            let mut command = background(wsl_core::system_program("powershell.exe"));
             command.args(["-NoProfile", "-NonInteractive", "-Command", SYSTEM_PROBE])
                 .env("WSL_DESKTOP_PROXY_TEST_URL", &self.test_url);
             (command, "Windows 系统设置")
         } else {
-            let mut command = background(system_root().join("curl.exe"));
+            let mut command = background(wsl_core::system_program("curl.exe"));
             command.args(["--disable", "--silent", "--show-error", "--head", "--connect-timeout", "6",
                 "--max-time", "12", "--output", "NUL", "--write-out", "%{http_code}\t%{proxy_used}\t%{http_connect}",
                 "--proto", "=http,https", "--globoff"]);
@@ -207,10 +209,6 @@ fn password_blob(_: &[u8], _: bool) -> Result<Vec<u8>, String> {
     Err("保存代理密码需要 Windows 凭据保护。".into())
 }
 
-fn system_root() -> PathBuf {
-    PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32")
-}
-
 /// Hard wall for the whole probe, so a stalled DNS lookup or a cold PowerShell
 /// start cannot block the worker thread indefinitely.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
@@ -230,21 +228,20 @@ fn wait_bounded(child: &mut wsl_core::ManagedChild, limit: std::time::Duration) 
     let stdout = drain(child.take_stdout().ok_or("无法读取连接测试输出。")?);
     let stderr = drain(child.take_stderr().ok_or("无法读取连接测试错误输出。")?);
     let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| format!("无法读取连接测试结果：{error}"))? {
+    match child.wait_exit(limit, None).map_err(|error| format!("无法读取连接测试结果：{error}"))? {
+        wsl_core::WaitOutcome::Exited(status) => {
             let read = |pipe: std::sync::mpsc::Receiver<Vec<u8>>| {
                 pipe.recv_timeout(limit.saturating_sub(started.elapsed()))
                     .map_err(|_| "读取连接测试输出超时。".to_owned())
             };
             let stdout = read(stdout)?;
             let stderr = read(stderr)?;
-            return Ok(Output { status, stdout, stderr });
+            Ok(Output { status, stdout, stderr })
         }
-        if started.elapsed() >= limit {
+        wsl_core::WaitOutcome::TimedOut | wsl_core::WaitOutcome::Cancelled => {
             child.stop();
-            return Err("连接测试超时，请检查网络或代理是否响应。".into());
+            Err("连接测试超时，请检查网络或代理是否响应。".into())
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -385,16 +382,72 @@ fn normalize_bypass(value: &str) -> Result<String, String> {
     Ok(normalized.join(","))
 }
 
-fn parse_test_url(value: &str) -> Result<Url, String> {
+fn parse_test_url(value: &str) -> Result<String, String> {
     let value = value.trim();
-    let value = if value.is_empty() { DEFAULT_TEST_URL } else { value };
-    let url = Url::parse(value).map_err(|_| "请输入完整的 HTTP 或 HTTPS 测试地址。")?;
-    if value.len() > 4096 || !matches!(url.scheme(), "http" | "https") || !url.has_host()
-        || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
-    {
+    if value.is_empty() {
+        return Ok(DEFAULT_TEST_URL.to_owned());
+    }
+    if value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if value.len() > 4096 || !matches!(scheme.as_str(), "http" | "https") || rest.contains('#') {
         return Err("测试地址须为 HTTP 或 HTTPS，且不能包含凭据或片段。".into());
     }
-    Ok(url)
+    let split_pos = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(split_pos);
+    if authority.is_empty() || authority.contains('@') {
+        return Err("测试地址须为 HTTP 或 HTTPS，且不能包含凭据或片段。".into());
+    }
+    let (host_valid, norm_authority) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((addr, port_part)) = inner.split_once(']') else {
+            return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+        };
+        let Ok(ip) = addr.parse::<Ipv6Addr>() else {
+            return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+        };
+        let norm_port = if port_part.is_empty() {
+            String::new()
+        } else if let Some(digits) = port_part.strip_prefix(':') {
+            let Some(port) = digits.parse::<u16>().ok().filter(|&p| p > 0) else {
+                return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+            };
+            format!(":{port}")
+        } else {
+            return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+        };
+        (true, format!("[{ip}]{norm_port}"))
+    } else {
+        let (host, norm_port) = match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                let Some(port) = p.parse::<u16>().ok().filter(|&v| v > 0) else {
+                    return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+                };
+                (h, format!(":{port}"))
+            }
+            None => (authority, String::new()),
+        };
+        let valid = valid_hostname(host) || host.parse::<Ipv4Addr>().is_ok();
+        (valid, format!("{}{norm_port}", host.to_ascii_lowercase()))
+    };
+    if !host_valid
+        || suffix
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`'))
+    {
+        return Err("请输入完整的 HTTP 或 HTTPS 测试地址。".into());
+    }
+    let normalized_suffix = if suffix.is_empty() {
+        "/".to_owned()
+    } else if suffix.starts_with('?') {
+        format!("/{suffix}")
+    } else {
+        suffix.to_owned()
+    };
+    Ok(format!("{scheme}://{norm_authority}{normalized_suffix}"))
 }
 
 #[cfg(test)]
@@ -513,5 +566,24 @@ mod tests {
             &format!("{address}/direct")).unwrap();
         assert!(bypassed.probe().unwrap().contains("按绕过名单直连 · HTTP 200"));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn parses_test_urls_without_url_crate() {
+        assert_eq!(parse_test_url("").unwrap(), DEFAULT_TEST_URL);
+        assert_eq!(parse_test_url("HTTPS://Example.COM:8443/path?a=1").unwrap(), "https://example.com:8443/path?a=1");
+        assert_eq!(parse_test_url("http://[::1]:8080").unwrap(), "http://[::1]:8080/");
+        assert_eq!(parse_test_url("http://127.0.0.1?ok=1").unwrap(), "http://127.0.0.1/?ok=1");
+        for bad in [
+            "ftp://example.com/",
+            "http://user:pass@localhost",
+            "https://example.com/#frag",
+            "http://example.com:0/",
+            "http://example.com:70000/",
+            "http://",
+            "example.com",
+        ] {
+            assert!(parse_test_url(bad).is_err(), "expected err for {bad}");
+        }
     }
 }

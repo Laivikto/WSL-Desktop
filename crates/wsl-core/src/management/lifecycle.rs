@@ -1,14 +1,28 @@
-use super::{absolute, format_bytes, instance, io_error, path_text, storage};
+use super::{absolute, base_path_of, format_bytes, instance, io_error, path_text};
 use crate::{
     archive::{self, TaskReporter},
     distributions, run_wsl, run_wsl_for, run_wsl_tracked, valid_catalog_id,
 };
 use std::{
     fs,
-    io::{Read, Seek},
+    io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
     time::Duration,
 };
+
+fn supports_import_in_place() -> bool {
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let Ok(help) = run_wsl(&["--help"]) else { return false };
+    let supported = help.contains("--import-in-place");
+    CACHED.store(if supported { 2 } else { 1 }, Ordering::Release);
+    supported
+}
 
 pub(super) fn backup_distro(
     distro: &str,
@@ -28,7 +42,7 @@ pub(super) fn backup_distro(
     let level = archive::CompressionLevel::parse(level)?;
     let parent = output.parent().ok_or("无法获得备份目录。")?;
     let mut source_size = None;
-    if let Ok(disk) = storage(&row.name) {
+    if let Ok(disk) = base_path_of(&row) {
         if let Ok(length) = fs::metadata(disk.join("ext4.vhdx")).map(|meta| meta.len()) {
             source_size = Some(length);
             archive::ensure_space(parent, length, "备份")?;
@@ -96,8 +110,9 @@ pub(super) fn clone_distro(
         _ => return Err("无法确认源发行版的 WSL 版本。".into()),
     };
     let (name, version, target) = import_target(name, version, destination)?;
-    if let Ok(disk) = storage(&row.name).map(|directory| directory.join("ext4.vhdx")) {
-        if let Ok(length) = fs::metadata(&disk).map(|meta| meta.len()) {
+    let disk = base_path_of(&row).ok().map(|directory| directory.join("ext4.vhdx"));
+    if let Some(disk_path) = disk.as_deref() {
+        if let Ok(length) = fs::metadata(disk_path).map(|meta| meta.len()) {
             archive::ensure_space(
                 target.parent().ok_or("找不到克隆目标的上级目录。")?,
                 length.saturating_mul(2),
@@ -107,9 +122,8 @@ pub(super) fn clone_distro(
     }
     if version == "2" {
         task.phase("正在检查 WSL 和虚拟磁盘是否支持快速克隆", false);
-        let disk = storage(&row.name).ok().map(|directory| directory.join("ext4.vhdx"));
         if let Some(disk) = disk.filter(|path| path.is_file()) {
-            if run_wsl(&["--help"]).is_ok_and(|help| help.contains("--import-in-place")) {
+            if supports_import_in_place() {
                 return clone_virtual_disk(&row.name, name, &target, &disk, task);
             }
         }
@@ -161,33 +175,33 @@ fn clone_virtual_disk(
         // Allow other readers. Prevent writes or a move until the copy is complete.
         access.share_mode(1);
     }
-    let mut source = access
+    let mut source_file = access
         .open(source)
         .map_err(|error| format!("无法以只读方式锁定源磁盘，请确认源发行版已停止：{error}"))?;
-    if instance(source_name)?.running != Some(false) {
+    if crate::is_distro_running(source_name)? {
         return Err("源发行版已启动或状态不明确，请停止后重试。".into());
     }
+    let total = source_file.metadata().map_err(io_error)?.len();
     let mut signature = [0; 8];
-    source.read_exact(&mut signature).map_err(io_error)?;
+    source_file.read_exact(&mut signature).map_err(io_error)?;
     if &signature != b"vhdxfile" {
         return Err("源磁盘文件缺少有效的 VHDX 签名。".into());
     }
-    source.rewind().map_err(io_error)?;
 
     let parent = target.parent().ok_or("找不到克隆目标的上级目录。")?;
     let staging_dir = tempfile::Builder::new()
         .prefix("wsl-desktop-stage-")
         .tempdir_in(parent)
         .map_err(io_error)?;
-    let mut staging = tempfile::Builder::new()
+    let staging = tempfile::Builder::new()
         .prefix("wsl-clone-")
         .suffix(".vhdx.part")
         .tempfile_in(staging_dir.path())
-        .map_err(io_error)?;
-    let staging_path = staging.path().to_owned();
-    (task.scratch)(&staging_path, false)?;
-    archive::copy_virtual_disk(&mut source, staging.as_file_mut(), task)?;
-    drop(source);
+        .map_err(io_error)?
+        .into_temp_path();
+    (task.scratch)(&staging, false)?;
+    archive::copy_virtual_disk(source, &staging, total, task)?;
+    drop(source_file);
 
     task.phase("正在提交克隆磁盘，随后由 WSL 注册", false);
     task.check_cancelled()?;
@@ -195,7 +209,7 @@ fn clone_virtual_disk(
     let disk_arg = path_text(&destination)?;
     fs::create_dir(target).map_err(io_error)?;
     match staging.persist_noclobber(&destination) {
-        Ok(disk) => drop(disk),
+        Ok(()) => {}
         Err(error) => {
             let _ = fs::remove_dir(target);
             return Err(format!("无法保存克隆磁盘：{}", error.error));
@@ -214,8 +228,8 @@ fn clone_virtual_disk(
 
 fn verify_disk_clone(name: &str, destination: &Path) -> Result<(), String> {
     let verified = (|| {
-        let row = instance(name)?;
-        let registered = storage(name)?.join("ext4.vhdx").canonicalize().map_err(io_error)?;
+        let row = super::registered_instance(name)?;
+        let registered = base_path_of(&row)?.join("ext4.vhdx").canonicalize().map_err(io_error)?;
         let expected = destination.canonicalize().map_err(io_error)?;
         Ok::<_, String>(row.version == Some(2) && registered == expected)
     })();

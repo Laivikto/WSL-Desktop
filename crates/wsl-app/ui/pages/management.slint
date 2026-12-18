@@ -1,21 +1,11 @@
 import { Button, ComboBox, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { StableComboBox } from "../components.slint";
-import { TaskKind, Theme } from "../types.slint";
+import { AppState, TaskKind, Theme } from "../types.slint";
 
 export component ManagementPage inherits VerticalLayout {
     spacing: 9px;
 
-    in property <string> queue-notice;
     in property <string> light-notice;
-    in property <string> management-message;
-    in property <bool> management-can-cancel;
-    in property <float> management-progress;
-    in property <bool> management-active;
-    in property <bool> light-busy;
-    in property <bool> path-dialog-open;
-    in property <bool> can-queue;
-    in property <bool> queue-paused;
-    in property <bool> hermes-busy;
     in property <int> proxy-mode;
     in property <string> panel-port;
     in property <string> hermes-message;
@@ -49,7 +39,6 @@ export component ManagementPage inherits VerticalLayout {
     in-out property <string> backup-level;
     in-out property <string> restore-path;
 
-    pure callback is-available(string) -> bool;
     callback manage(TaskKind, string, string, string, string);
     callback cancel-management();
     callback read-wsl2-advanced();
@@ -61,15 +50,15 @@ export component ManagementPage inherits VerticalLayout {
     callback hermes-action(int);
     callback return-to-instances();
 
-    if root.queue-notice != "" : Text { text: root.queue-notice; color: Theme.accent; wrap: word-wrap; font-size: 13px; }
+    if AppState.queue-notice != "" : Text { text: AppState.queue-notice; color: Theme.accent; wrap: word-wrap; font-size: 13px; }
     if root.light-notice != "" : Text { text: root.light-notice; color: Theme.ink; wrap: word-wrap; font-size: 13px; }
-    if root.management-message != "" : HorizontalLayout {
+    if AppState.management-message != "" : HorizontalLayout {
         spacing: 8px;
-        Text { text: root.management-message; color: Theme.ink; wrap: word-wrap; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
-        if root.management-can-cancel : Button { text: @tr("取消任务"); clicked => { root.cancel-management(); } }
+        Text { text: AppState.management-message; color: Theme.ink; wrap: word-wrap; font-size: 13px; horizontal-stretch: 1; vertical-alignment: center; }
+        if AppState.management-can-cancel : Button { text: @tr("取消任务"); clicked => { root.cancel-management(); } }
     }
-    if root.management-progress >= 0 : ProgressIndicator {
-        progress: root.management-progress;
+    if AppState.management-progress >= 0 : ProgressIndicator {
+        progress: AppState.management-progress;
     }
 
     ScrollView {
@@ -86,8 +75,8 @@ export component ManagementPage inherits VerticalLayout {
                 cpu := LineEdit { text <=> root.cpu-value; placeholder-text: @tr("处理器数量"); horizontal-stretch: 1; }
                 mem := LineEdit { text <=> root.mem-value; placeholder-text: @tr("内存 GiB"); horizontal-stretch: 1; }
                 swap := LineEdit { text <=> root.swap-value; placeholder-text: @tr("交换空间 GiB"); horizontal-stretch: 1; }
-                Button { text: @tr("查看当前设置"); enabled: root.is-available(""); clicked => { root.manage(TaskKind.read-resources, "", "", "", ""); } }
-                Button { text: @tr("保存资源设置"); enabled: root.is-available(""); clicked => { root.manage(TaskKind.save-resources, "", cpu.text, mem.text, swap.text); } }
+                Button { text: @tr("查看当前设置"); enabled: AppState.available(""); clicked => { root.manage(TaskKind.read-resources, "", "", "", ""); } }
+                Button { text: @tr("保存资源设置"); enabled: AppState.available(""); clicked => { root.manage(TaskKind.save-resources, "", cpu.text, mem.text, swap.text); } }
             }
             Text { text: @tr("留空保留原设置，输入 default 恢复默认。容量默认 GiB，支持 MB 和 TB，小数向上取整到 MiB。"); color: Theme.muted; wrap: word-wrap; font-size: 12px; }
             if root.mem-preview != "" || root.swap-preview != "" : Text {
@@ -104,9 +93,9 @@ export component ManagementPage inherits VerticalLayout {
                     HorizontalLayout {
                         spacing: 8px;
                         Text { text: @tr("WSL 2 高级配置 · .wslconfig"); color: Theme.ink; font-size: 14px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
-                        Button { text: @tr("读取高级配置"); enabled: root.is-available(""); clicked => { root.read-wsl2-advanced(); } }
+                        Button { text: @tr("读取高级配置"); enabled: AppState.available(""); clicked => { root.read-wsl2-advanced(); } }
                         Button {
-                            text: @tr("保存高级配置"); enabled: root.is-available("");
+                            text: @tr("保存高级配置"); enabled: AppState.available("");
                             clicked => { root.save-wsl2-advanced(root.wsl2-networking-index, root.wsl2-dns-index, root.wsl2-firewall-index, root.wsl2-reclaim-index, root.wsl2-sparse-index); }
                         }
                     }
@@ -115,27 +104,27 @@ export component ManagementPage inherits VerticalLayout {
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
                             Text { text: "networkingMode"; color: Theme.muted; font-size: 11px; }
-                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "nat", "mirrored"]; selected-index <=> root.wsl2-networking-index; enabled: root.is-available(""); }
+                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "nat", "mirrored"]; selected-index <=> root.wsl2-networking-index; enabled: AppState.available(""); }
                         }
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
                             Text { text: "dnsTunneling"; color: Theme.muted; font-size: 11px; }
-                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-dns-index; enabled: root.is-available(""); }
+                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-dns-index; enabled: AppState.available(""); }
                         }
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
                             Text { text: "firewall"; color: Theme.muted; font-size: 11px; }
-                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-firewall-index; enabled: root.is-available(""); }
+                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-firewall-index; enabled: AppState.available(""); }
                         }
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
                             Text { text: "autoMemoryReclaim [experimental]"; color: Theme.muted; font-size: 11px; overflow: elide; }
-                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "disabled", "gradual", "dropcache"]; selected-index <=> root.wsl2-reclaim-index; enabled: root.is-available(""); }
+                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "disabled", "gradual", "dropcache"]; selected-index <=> root.wsl2-reclaim-index; enabled: AppState.available(""); }
                         }
                         VerticalLayout {
                             spacing: 4px; horizontal-stretch: 1;
                             Text { text: "sparseVhd [experimental]"; color: Theme.muted; font-size: 11px; overflow: elide; }
-                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-sparse-index; enabled: root.is-available(""); }
+                            StableComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; selected-index <=> root.wsl2-sparse-index; enabled: AppState.available(""); }
                         }
                     }
                 }
@@ -162,10 +151,10 @@ export component ManagementPage inherits VerticalLayout {
                     }
                     horizontal-stretch: 1;
                 }
-                Button { text: @tr("查看磁盘"); enabled: root.is-available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.disk-info, root.management-name, "", "", ""); } }
+                Button { text: @tr("查看磁盘"); enabled: AppState.available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.disk-info, root.management-name, "", "", ""); } }
                 Button {
                     text: root.preferred-editor-label != "" ? @tr("用 {} 打开", root.preferred-editor-label) : @tr("用默认编辑器打开");
-                    enabled: root.is-available(root.management-name) && root.management-name != "";
+                    enabled: AppState.available(root.management-name) && root.management-name != "";
                     clicked => { root.open-preferred-editor(root.management-name); }
                 }
             }
@@ -177,7 +166,7 @@ export component ManagementPage inherits VerticalLayout {
                     width: 170px;
                     model: root.editor-options;
                     selected-index <=> root.editor-option-index;
-                    enabled: !root.light-busy;
+                    enabled: !AppState.light-busy;
                     selection-changed(index) => { root.select-editor-option(index); }
                 }
                 LineEdit {
@@ -185,22 +174,22 @@ export component ManagementPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     placeholder-text: @tr("可选：VS Code / Cursor / Windsurf / VSCodium / Antigravity 路径");
                 }
-                Button { text: @tr("选编辑器…"); enabled: !root.light-busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
-                Button { text: @tr("设为默认"); enabled: !root.light-busy; clicked => { root.save-editor-path(root.vscode-path); } }
+                Button { text: @tr("选编辑器…"); enabled: !AppState.light-busy && !AppState.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
+                Button { text: @tr("设为默认"); enabled: !AppState.light-busy; clicked => { root.save-editor-path(root.vscode-path); } }
                 Button {
                     text: @tr("用自定义路径打开");
-                    enabled: root.is-available(root.management-name) && root.vscode-path != "" && root.management-name != "";
-                    clicked => { root.manage(TaskKind.open-editor-at, root.management-name, root.vscode-path, "", ""); }
+                    enabled: AppState.available(root.management-name) && root.vscode-path != "" && root.management-name != "";
+                    clicked => { root.manage(TaskKind.open-editor, root.management-name, root.vscode-path, "", ""); }
                 }
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 target := LineEdit { placeholder-text: @tr("新的磁盘目录，例如 D:\\WSL\\Ubuntu"); text <=> root.move-path; horizontal-stretch: 1; }
-                Button { text: @tr("选上级…"); enabled: root.can-queue && !root.path-dialog-open; clicked => { root.pick-path(2, root.move-path); } }
-                Button { text: root.management-active ? @tr("排队移动") : @tr("移动已停止的实例"); enabled: root.can-queue && root.management-name != "" && target.text != ""; clicked => { root.manage(TaskKind.move-distro, root.management-name, target.text, "", ""); } }
+                Button { text: @tr("选上级…"); enabled: AppState.can-queue && !AppState.path-dialog-open; clicked => { root.pick-path(2, root.move-path); } }
+                Button { text: AppState.management-active ? @tr("排队移动") : @tr("移动已停止的实例"); enabled: AppState.can-queue && root.management-name != "" && target.text != ""; clicked => { root.manage(TaskKind.move-distro, root.management-name, target.text, "", ""); } }
                 size := LineEdit { text <=> root.disk-capacity; width: 110px; placeholder-text: @tr("新容量 GiB"); }
-                Button { text: root.management-active ? @tr("排队扩容") : @tr("扩容"); enabled: root.can-queue && root.management-name != "" && size.text != ""; clicked => { root.manage(TaskKind.resize, root.management-name, size.text, "", ""); } }
+                Button { text: AppState.management-active ? @tr("排队扩容") : @tr("扩容"); enabled: AppState.can-queue && root.management-name != "" && size.text != ""; clicked => { root.manage(TaskKind.resize, root.management-name, size.text, "", ""); } }
             }
 
             HorizontalLayout {
@@ -210,13 +199,13 @@ export component ManagementPage inherits VerticalLayout {
                     color: Theme.muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; font-size: 12px;
                 }
                 Button {
-                    text: root.management-active ? @tr("排队离线压缩") : @tr("离线安全压缩");
-                    enabled: root.can-queue && root.management-name != "";
+                    text: AppState.management-active ? @tr("排队离线压缩") : @tr("离线安全压缩");
+                    enabled: AppState.can-queue && root.management-name != "";
                     clicked => { root.pending-compact-mode = "offline"; }
                 }
                 Button {
-                    text: root.management-active ? @tr("排队稀疏回收") : @tr("启用稀疏并回收");
-                    enabled: root.can-queue && root.management-name != "";
+                    text: AppState.management-active ? @tr("排队稀疏回收") : @tr("启用稀疏并回收");
+                    enabled: AppState.can-queue && root.management-name != "";
                     clicked => { root.pending-compact-mode = "sparse"; }
                 }
             }
@@ -243,10 +232,10 @@ export component ManagementPage inherits VerticalLayout {
                         Button { text: @tr("取消"); clicked => { root.pending-compact-mode = ""; } }
                         Button {
                             text: root.pending-compact-mode == "sparse"
-                                ? (root.management-active || root.queue-paused ? @tr("加入稀疏回收队列") : @tr("确认启用稀疏并回收"))
-                                : (root.management-active || root.queue-paused ? @tr("加入压缩队列") : @tr("确认离线压缩"));
+                                ? (AppState.management-active || AppState.queue-paused ? @tr("加入稀疏回收队列") : @tr("确认启用稀疏并回收"))
+                                : (AppState.management-active || AppState.queue-paused ? @tr("加入压缩队列") : @tr("确认离线压缩"));
                             primary: true;
-                            enabled: root.can-queue && root.management-name != "";
+                            enabled: AppState.can-queue && root.management-name != "";
                             clicked => {
                                 root.manage(TaskKind.compact, root.management-name, root.pending-compact-mode, "", "");
                                 root.pending-compact-mode = "";
@@ -261,9 +250,9 @@ export component ManagementPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 archive := LineEdit { placeholder-text: @tr("备份文件完整路径（.tar / .tar.gz）"); text <=> root.archive-path; horizontal-stretch: 1; }
-                Button { text: @tr("打开备份…"); enabled: root.can-queue && !root.path-dialog-open; clicked => { root.pick-path(0, root.archive-path); } }
-                Button { text: @tr("选保存位置…"); enabled: root.can-queue && !root.path-dialog-open; clicked => { root.pick-path(1, root.archive-path); } }
-                Button { text: root.management-active ? @tr("排队备份") : @tr("备份所选发行版"); enabled: root.can-queue && root.management-name != "" && archive.text != ""; clicked => { root.manage(TaskKind.backup, root.management-name, archive.text, root.backup-level, ""); } }
+                Button { text: @tr("打开备份…"); enabled: AppState.can-queue && !AppState.path-dialog-open; clicked => { root.pick-path(0, root.archive-path); } }
+                Button { text: @tr("选保存位置…"); enabled: AppState.can-queue && !AppState.path-dialog-open; clicked => { root.pick-path(1, root.archive-path); } }
+                Button { text: AppState.management-active ? @tr("排队备份") : @tr("备份所选发行版"); enabled: AppState.can-queue && root.management-name != "" && archive.text != ""; clicked => { root.manage(TaskKind.backup, root.management-name, archive.text, root.backup-level, ""); } }
             }
             HorizontalLayout {
                 spacing: 6px;
@@ -295,24 +284,24 @@ export component ManagementPage inherits VerticalLayout {
                 spacing: 8px;
                 restored := LineEdit { placeholder-text: @tr("新发行版名称"); horizontal-stretch: 1; }
                 restore-to := LineEdit { placeholder-text: @tr("新实例的完整存储目录"); text <=> root.restore-path; horizontal-stretch: 2; }
-                Button { text: @tr("选上级…"); enabled: root.can-queue && !root.path-dialog-open; clicked => { root.pick-path(3, root.restore-path); } }
+                Button { text: @tr("选上级…"); enabled: AppState.can-queue && !AppState.path-dialog-open; clicked => { root.pick-path(3, root.restore-path); } }
                 restore-version := LineEdit { width: 65px; text: "2"; }
-                Button { text: root.management-active ? @tr("排队还原") : @tr("还原到新实例"); enabled: root.can-queue && restored.text != "" && archive.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.restore, restored.text, archive.text, restore-to.text, restore-version.text); } }
-                Button { text: root.management-active ? @tr("排队克隆") : @tr("克隆到新实例"); enabled: root.can-queue && root.management-name != "" && restored.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.clone-distro, root.management-name, restored.text, restore-to.text, ""); } }
+                Button { text: AppState.management-active ? @tr("排队还原") : @tr("还原到新实例"); enabled: AppState.can-queue && restored.text != "" && archive.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.restore, restored.text, archive.text, restore-to.text, restore-version.text); } }
+                Button { text: AppState.management-active ? @tr("排队克隆") : @tr("克隆到新实例"); enabled: AppState.can-queue && root.management-name != "" && restored.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.clone-distro, root.management-name, restored.text, restore-to.text, ""); } }
             }
             HorizontalLayout {
                 spacing: 8px;
                 Text { text: @tr("搬迁 WSL 1 使用上方的新实例名称和目录，保留原实例。"); color: Theme.muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; font-size: 12px; }
-                Button { text: root.management-active ? @tr("排队搬迁 WSL 1") : @tr("搬迁 WSL 1"); enabled: root.can-queue && root.management-name != "" && restored.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.migrate-wsl1, root.management-name, restored.text, restore-to.text, ""); } }
+                Button { text: AppState.management-active ? @tr("排队搬迁 WSL 1") : @tr("搬迁 WSL 1"); enabled: AppState.can-queue && root.management-name != "" && restored.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.migrate-wsl1, root.management-name, restored.text, restore-to.text, ""); } }
             }
 
             Text { text: @tr("SSH · 所选发行版须已运行，并启用 systemd 和安装 OpenSSH Server"); color: Theme.ink; wrap: word-wrap; font-size: 15px; font-weight: 650; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: LayoutAlignment.start;
-                Button { text: @tr("查询 SSH"); enabled: root.is-available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "status", "", ""); } }
-                Button { text: @tr("开启 SSH"); enabled: root.is-available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "start", "", ""); } }
-                Button { text: @tr("关闭 SSH"); enabled: root.is-available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "stop", "", ""); } }
+                Button { text: @tr("查询 SSH"); enabled: AppState.available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "status", "", ""); } }
+                Button { text: @tr("开启 SSH"); enabled: AppState.available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "start", "", ""); } }
+                Button { text: @tr("关闭 SSH"); enabled: AppState.available(root.management-name) && root.management-name != ""; clicked => { root.manage(TaskKind.ssh, root.management-name, "stop", "", ""); } }
             }
 
             Rectangle {
@@ -323,9 +312,9 @@ export component ManagementPage inherits VerticalLayout {
                     Text { text: @tr("使用上方的 Linux TAR 和新实例目录创建 Hermes-Agent。安装完成后可在配置面板选择模型和填写 API 密钥。"); color: Theme.muted; wrap: word-wrap; font-size: 12px; }
                     HorizontalLayout {
                         spacing: 8px; alignment: LayoutAlignment.start;
-                        Button { text: @tr("创建专用实例"); enabled: root.can-queue && archive.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.create-hermes-env, "", archive.text, restore-to.text, ""); } }
-                        Button { text: @tr("检测安装状态"); enabled: root.is-available("Hermes-Agent") && !root.hermes-busy; clicked => { root.hermes-action(0); } }
-                        Button { text: @tr("安装 Hermes"); enabled: root.can-queue && !root.hermes-busy; clicked => { root.confirm-hermes-install = true; } }
+                        Button { text: @tr("创建专用实例"); enabled: AppState.can-queue && archive.text != "" && restore-to.text != ""; clicked => { root.manage(TaskKind.create-hermes-env, "", archive.text, restore-to.text, ""); } }
+                        Button { text: @tr("检测安装状态"); enabled: AppState.available("Hermes-Agent") && !AppState.hermes-busy; clicked => { root.hermes-action(0); } }
+                        Button { text: @tr("安装 Hermes"); enabled: AppState.can-queue && !AppState.hermes-busy; clicked => { root.confirm-hermes-install = true; } }
                     }
                     if root.confirm-hermes-install : VerticalLayout {
                         if root.proxy-mode != 0 : Text { text: @tr("使用 NAT 时，WSL 可能无法连接 Windows 上的 localhost 代理。"); wrap: word-wrap; color: Theme.muted; }
@@ -335,16 +324,16 @@ export component ManagementPage inherits VerticalLayout {
                             spacing: 8px; alignment: LayoutAlignment.start;
                             Button { text: @tr("取消"); clicked => { root.confirm-hermes-install = false; } }
                             Button {
-                                text: root.management-active || root.queue-paused ? @tr("加入安装队列") : @tr("确认安装");
-                                primary: true; enabled: root.can-queue && !root.hermes-busy;
+                                text: AppState.management-active || AppState.queue-paused ? @tr("加入安装队列") : @tr("确认安装");
+                                primary: true; enabled: AppState.can-queue && !AppState.hermes-busy;
                                 clicked => { root.confirm-hermes-install = false; root.manage(TaskKind.install-hermes, "", "", "", ""); }
                             }
                         }
                     }
                     HorizontalLayout {
                         spacing: 8px; alignment: LayoutAlignment.start;
-                        Button { text: @tr("打开配置面板"); primary: true; enabled: root.is-available("Hermes-Agent") && !root.hermes-busy; clicked => { root.hermes-action(1); } }
-                        Button { text: @tr("打开专用终端"); enabled: root.is-available("Hermes-Agent") && !root.hermes-busy; clicked => { root.manage(TaskKind.open-hermes-term, "", "", "", ""); } }
+                        Button { text: @tr("打开配置面板"); primary: true; enabled: AppState.available("Hermes-Agent") && !AppState.hermes-busy; clicked => { root.hermes-action(1); } }
+                        Button { text: @tr("打开专用终端"); enabled: AppState.available("Hermes-Agent") && !AppState.hermes-busy; clicked => { root.manage(TaskKind.open-hermes-term, "", "", "", ""); } }
                     }
                     if root.panel-port != "" : HorizontalLayout {
                         spacing: 8px;
@@ -352,12 +341,12 @@ export component ManagementPage inherits VerticalLayout {
                             text: @tr("退出应用时面板将停止。端口 ") + root.panel-port;
                             color: Theme.muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1;
                         }
-                        Button { text: @tr("停止面板"); enabled: !root.hermes-busy; clicked => { root.hermes-action(2); } }
+                        Button { text: @tr("停止面板"); enabled: !AppState.hermes-busy; clicked => { root.hermes-action(2); } }
                     }
                     if root.hermes-message != "" : Text { text: root.hermes-message; color: Theme.ink; wrap: word-wrap; font-size: 12px; }
                 }
             }
-            Button { text: @tr("刷新发行版列表"); enabled: !root.light-busy; clicked => { root.return-to-instances(); } }
+            Button { text: @tr("刷新发行版列表"); enabled: !AppState.light-busy; clicked => { root.return-to-instances(); } }
         }
     }
 }

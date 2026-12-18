@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -49,8 +50,12 @@ impl Queue {
     pub fn replace(&mut self, entries: VecDeque<Entry>) -> Result<(), String> {
         let folder = self.path.parent().ok_or("找不到任务队列目录。")?;
         let mut file = tempfile::NamedTempFile::new_in(folder).map_err(error_text)?;
-        serde_json::to_writer(&mut file, &entries.iter().map(Entry::value).collect::<Vec<_>>())
-            .map_err(error_text)?;
+        {
+            let mut writer = BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, &entries.iter().map(Entry::value).collect::<Vec<_>>())
+                .map_err(error_text)?;
+            writer.flush().map_err(error_text)?;
+        }
         file.as_file().sync_all().map_err(error_text)?;
         file.persist(&self.path).map_err(error_text)?;
         self.entries = entries;
@@ -75,9 +80,9 @@ impl Queue {
         self.replace(entries)
     }
 
-    pub fn discard_dispatched(&mut self, journal: &[Value]) -> Result<(), String> {
+    pub fn discard_dispatched(&mut self, journal: &[crate::journal::TaskRecord]) -> Result<(), String> {
         let mut entries = self.entries.clone();
-        entries.retain(|entry| !journal.iter().any(|record| record["id"] == entry.id));
+        entries.retain(|entry| !journal.iter().any(|record| record.id == entry.id));
         if entries.len() != self.entries.len() {
             self.replace(entries)?;
         }
@@ -161,7 +166,7 @@ mod tests {
         assert!(queue.paused);
         assert_eq!(queue.entries.len(), 2);
         let snapshot = crate::journal::snapshot(data).unwrap();
-        assert_eq!(snapshot[0]["status"], "待核对");
+        assert_eq!(snapshot[0].status, "待核对");
         assert!(Journal::begin_dispatch(data, "备份发行版", "old", Value::Null, Some(&id)).is_err());
         queue.discard_dispatched(&snapshot).unwrap();
         assert_eq!(queue.entries.len(), 1);

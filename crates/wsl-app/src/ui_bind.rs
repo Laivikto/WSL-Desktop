@@ -1,71 +1,181 @@
 use crate::{
-    i18n::{self, Feedback},
-    journal, logging, platform,
-    prefs::AppPrefs,
-    queue,
-    task_op::{human_bytes, ManagementRequest, TaskOp},
-    CatalogRow, Dashboard, DistroRow, Localized, SystemRow, TaskRow,
+    i18n::{self, Notice},
+    journal, logging, platform, queue,
+    task_op::ManagementRequest,
+    AppState, CatalogRow, Dashboard, DistroRow, TaskRow,
 };
 use slint::{ComponentHandle, Model, SharedString, VecModel};
 use std::{
-    cell::RefCell,
+    cell::Cell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
 };
-use wsl_core::Distribution;
+use wsl_core::{format_bytes, Distribution, DistroSystem};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum NoticeSlot {
+    Message = 0,
+    Home = 1,
+    Queue = 2,
+    Management = 3,
+    Light = 4,
+    Advanced = 5,
+    Catalog = 6,
+    Hermes = 7,
+    TaskCheck = 8,
+    Log = 9,
+    LogEmpty = 10,
+    Mcp = 11,
+    Proxy = 12,
+    WslDiagnostic = 13,
+}
+
+const SLOT_COUNT: usize = 14;
+
+#[derive(Default)]
+pub struct NoticeStore {
+    slots: [Notice; SLOT_COUNT],
+}
+
+impl NoticeStore {
+    pub fn set(&mut self, window: &Dashboard, slot: NoticeSlot, notice: Notice) {
+        self.slots[slot as usize] = notice;
+        self.apply_slot(window, slot);
+    }
+
+    pub fn clear(&mut self, window: &Dashboard, slot: NoticeSlot) {
+        self.set(window, slot, Notice::Empty);
+    }
+
+    pub fn reapply_all(&mut self, window: &Dashboard) {
+        if window.get_home_notice().is_empty() {
+            self.slots[NoticeSlot::Home as usize] = Notice::Empty;
+        }
+        if window.get_advanced_notice().is_empty() {
+            self.slots[NoticeSlot::Advanced as usize] = Notice::Empty;
+        }
+        for idx in 0..SLOT_COUNT {
+            if !self.slots[idx].is_empty() {
+                let slot = match idx {
+                    0 => NoticeSlot::Message,
+                    1 => NoticeSlot::Home,
+                    2 => NoticeSlot::Queue,
+                    3 => NoticeSlot::Management,
+                    4 => NoticeSlot::Light,
+                    5 => NoticeSlot::Advanced,
+                    6 => NoticeSlot::Catalog,
+                    7 => NoticeSlot::Hermes,
+                    8 => NoticeSlot::TaskCheck,
+                    9 => NoticeSlot::Log,
+                    10 => NoticeSlot::LogEmpty,
+                    11 => NoticeSlot::Mcp,
+                    12 => NoticeSlot::Proxy,
+                    _ => NoticeSlot::WslDiagnostic,
+                };
+                self.apply_slot(window, slot);
+            }
+        }
+    }
+
+    fn apply_slot(&self, window: &Dashboard, slot: NoticeSlot) {
+        let text: SharedString = self.slots[slot as usize].render_current().into();
+        match slot {
+            NoticeSlot::Message => window.set_message(text),
+            NoticeSlot::Home => window.set_home_notice(text),
+            NoticeSlot::Queue => window.global::<AppState>().set_queue_notice(text),
+            NoticeSlot::Management => window.global::<AppState>().set_management_message(text),
+            NoticeSlot::Light => window.set_light_notice(text),
+            NoticeSlot::Advanced => window.set_advanced_notice(text),
+            NoticeSlot::Catalog => window.set_catalog_message(text),
+            NoticeSlot::Hermes => window.set_hermes_message(text),
+            NoticeSlot::TaskCheck => window.set_task_check_result(text),
+            NoticeSlot::Log => window.set_log_notice(text),
+            NoticeSlot::LogEmpty => window.set_log_empty(text),
+            NoticeSlot::Mcp => window.set_mcp_notice(text),
+            NoticeSlot::Proxy => window.set_proxy_notice(text),
+            NoticeSlot::WslDiagnostic => window.set_wsl_diagnostic(text),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn apply_refresh_result(
     window: &Dashboard,
     rows: &Arc<Mutex<Vec<Distribution>>>,
+    distro_model: &Rc<VecModel<DistroRow>>,
+    rows_initialized: &Rc<Cell<bool>>,
+    systems: &HashMap<String, DistroSystem>,
     result: Result<Vec<Distribution>, String>,
     action_error: Option<String>,
     fallback: Option<Vec<Distribution>>,
+    notices: &mut NoticeStore,
 ) {
-    window.set_light_busy(false);
-    window.set_busy(window.get_management_active());
+    let app = window.global::<AppState>();
+    app.set_light_busy(false);
+    app.set_busy(app.get_management_active());
     window.set_home_loading(false);
     let mut issue = action_error;
-    match result {
-        Ok(list) => {
-            *rows.lock().unwrap() = list;
-        }
-        Err(_) if fallback.is_some() && issue.is_none() => {
-            *rows.lock().unwrap() = fallback.unwrap();
-        }
-        Err(error) => {
-            let mut current = rows.lock().unwrap();
-            let error = if let Some(list) = fallback {
-                *current = list;
-                format!("正在显示本机登记的发行版，实时状态不可用。\n{error}")
-            } else if !current.is_empty() {
-                for row in current.iter_mut() {
-                    row.running = None;
+    let mut changed = !rows_initialized.get();
+    {
+        let mut current = rows.lock().unwrap();
+        match result {
+            Ok(list) => {
+                if *current != list {
+                    *current = list;
+                    changed = true;
                 }
-                format!("正在显示上次查询的发行版，实时状态不可用。\n{error}")
-            } else {
-                error
-            };
-            issue = Some(match issue {
-                Some(action_error) => format!("{action_error}\n\n{error}"),
-                None => error,
-            });
+            }
+            Err(_) if fallback.is_some() && issue.is_none() => {
+                let fb = fallback.unwrap();
+                if *current != fb {
+                    *current = fb;
+                    changed = true;
+                }
+            }
+            Err(error) => {
+                let error = if let Some(list) = fallback {
+                    if *current != list {
+                        *current = list;
+                        changed = true;
+                    }
+                    format!("正在显示本机登记的发行版，实时状态不可用。\n{error}")
+                } else if !current.is_empty() {
+                    for row in current.iter_mut() {
+                        if row.running.is_some() {
+                            row.running = None;
+                            changed = true;
+                        }
+                    }
+                    format!("正在显示上次查询的发行版，实时状态不可用。\n{error}")
+                } else {
+                    error
+                };
+                issue = Some(match issue {
+                    Some(action_error) => format!("{action_error}\n\n{error}"),
+                    None => error,
+                });
+            }
+        }
+        let pending_stop = window.get_pending_stop();
+        if !pending_stop.is_empty()
+            && !current
+                .iter()
+                .any(|row| row.name.eq_ignore_ascii_case(pending_stop.as_str()) && row.running == Some(true))
+        {
+            window.set_pending_stop("".into());
+        }
+        if changed {
+            show_rows(window, distro_model, &current, systems);
+            rows_initialized.set(true);
         }
     }
     window.set_failed(issue.is_some());
-    let current = rows.lock().unwrap();
-    let pending_stop = window.get_pending_stop();
-    if !pending_stop.is_empty()
-        && !current
-            .iter()
-            .any(|row| row.name.eq_ignore_ascii_case(pending_stop.as_str()) && row.running == Some(true))
-    {
-        window.set_pending_stop("".into());
-    }
-    show_rows(window, &current);
     if let Some(error) = issue {
         window.set_failed(true);
-        window.set_message_text(Feedback::raw(&error).into());
+        notices.set(window, NoticeSlot::Message, Notice::raw(&error));
     }
 }
 
@@ -81,7 +191,12 @@ pub fn apply_log_settings(window: &Dashboard, settings: &logging::Settings, popu
     }
 }
 
-pub fn check_logs(data: PathBuf, reply: slint::Weak<Dashboard>, manual: bool) {
+pub fn check_logs(
+    data: PathBuf,
+    reply: slint::Weak<Dashboard>,
+    notices: Arc<Mutex<NoticeStore>>,
+    manual: bool,
+) {
     std::thread::spawn(move || {
         let result = logging::cleanup(&data, manual);
         let _ = slint::invoke_from_event_loop(move || {
@@ -93,16 +208,19 @@ pub fn check_logs(data: PathBuf, reply: slint::Weak<Dashboard>, manual: bool) {
                 Ok((settings, summary)) => {
                     apply_log_settings(&window, &settings, false);
                     if let Some((count, bytes)) = summary.filter(|_| manual) {
-                        window.set_log_notice_text(
-                            Feedback::key(
+                        notices.lock().unwrap().set(
+                            &window,
+                            NoticeSlot::Log,
+                            Notice::key(
                                 "logs.cleaned",
                                 &[("count", &count.to_string()), ("bytes", &bytes.to_string())],
-                            )
-                            .into(),
+                            ),
                         );
                     }
                 }
-                Err(error) if manual => window.set_log_notice_text(Feedback::raw(&error).into()),
+                Err(error) if manual => {
+                    notices.lock().unwrap().set(&window, NoticeSlot::Log, Notice::raw(&error));
+                }
                 Err(_) => {}
             }
         });
@@ -141,49 +259,55 @@ pub fn refresh_editor_options(
     window.set_preferred_editor_label(label.into());
 }
 
-pub fn update_queue_view(window: &Dashboard, queue: &queue::Queue) {
+pub fn update_queue_view(window: &Dashboard, queue: &queue::Queue, queue_running: bool) {
     let rows: Vec<_> = queue
         .entries
         .iter()
-        .skip(usize::from(window.get_queue_running()))
+        .skip(usize::from(queue_running))
         .filter_map(|entry| entry.request.description())
         .map(|(title, subject)| SharedString::from(format!("{title} · {subject}")))
         .collect();
     window.set_queued_tasks(slint::ModelRc::new(VecModel::from(rows)));
-    window.set_queue_paused(queue.paused && !queue.entries.is_empty());
+    window.global::<AppState>().set_queue_paused(queue.paused && !queue.entries.is_empty());
+}
+
+pub fn apply_task_records(
+    window: &Dashboard,
+    result: Result<Vec<journal::TaskRecord>, String>,
+) {
+    match result {
+        Ok(entries) => {
+            let rows: Vec<_> = entries
+                .iter()
+                .map(|entry| {
+                    let scratch = if entry.scratch["handed_off"] == true {
+                        i18n::t("task.scratch_kept", &[])
+                    } else {
+                        i18n::notice(entry.scratch_notice.as_deref().unwrap_or_default())
+                    };
+                    TaskRow {
+                        id: entry.id.as_str().into(),
+                        title: i18n::task_title(&entry.name).into(),
+                        subject: i18n::task_subject(&entry.subject).into(),
+                        status: entry.status.as_str().into(),
+                        detail: i18n::notice(&entry.message).into(),
+                        scratch: scratch.into(),
+                        can_check: !entry.context.is_null(),
+                    }
+                })
+                .collect();
+            window.set_task_records(slint::ModelRc::new(VecModel::from(rows)));
+            window.set_task_history_error("".into());
+        }
+        Err(error) => window.set_task_history_error(i18n::notice(&error).into()),
+    }
 }
 
 pub fn update_task_view(folder: &Path, reply: slint::Weak<Dashboard>) {
     let result = journal::snapshot(folder);
     let _ = slint::invoke_from_event_loop(move || {
         let Some(window) = reply.upgrade() else { return };
-        match result {
-            Ok(entries) => {
-                let rows: Vec<_> = entries
-                    .iter()
-                    .map(|entry| {
-                        let field = |key: &str| SharedString::from(entry[key].as_str().unwrap_or_default());
-                        let scratch = if entry["scratch"]["handed_off"] == true {
-                            i18n::t("task.scratch_kept", &[])
-                        } else {
-                            i18n::notice(entry["scratch_notice"].as_str().unwrap_or_default())
-                        };
-                        TaskRow {
-                            id: field("id"),
-                            title: i18n::task_title(field("name").as_str()).into(),
-                            subject: i18n::task_subject(field("subject").as_str()).into(),
-                            status: field("status"),
-                            detail: i18n::notice(field("message").as_str()).into(),
-                            scratch: scratch.into(),
-                            can_check: !entry["context"].is_null(),
-                        }
-                    })
-                    .collect();
-                window.set_task_records(slint::ModelRc::new(VecModel::from(rows)));
-                window.set_task_history_error("".into());
-            }
-            Err(error) => window.set_task_history_error(i18n::notice(&error).into()),
-        }
+        apply_task_records(&window, result);
     });
 }
 
@@ -218,7 +342,7 @@ pub fn apply_language(ui: &Dashboard, index: i32) -> Result<&'static str, String
     };
     slint::select_bundled_translation(locale).map_err(|error| error.to_string())?;
     i18n::set_language(index);
-    ui.set_language_index(index);
+    ui.global::<AppState>().set_language_index(index);
     Ok(code)
 }
 
@@ -231,17 +355,8 @@ pub fn was_stopped(rows: &[Distribution], name: &str) -> bool {
         .any(|row| row.name.eq_ignore_ascii_case(name) && row.running == Some(false))
 }
 
-pub fn finish_light(window: &Dashboard, refresh: bool) {
-    window.set_light_busy(false);
-    window.set_busy(window.get_management_active());
-    if refresh {
-        window.set_refresh_pending(true);
-    }
-    window.invoke_queue_wakeup();
-}
-
 pub fn can_run_light(window: &Dashboard, target: &str) -> bool {
-    window.invoke_available(target.into())
+    window.global::<AppState>().invoke_available(target.into())
 }
 
 pub fn selected_index(names: &[SharedString], selected: &str) -> i32 {
@@ -251,7 +366,12 @@ pub fn selected_index(names: &[SharedString], selected: &str) -> i32 {
         .map_or(-1, |index| index as i32)
 }
 
-pub fn show_rows(ui: &Dashboard, all: &[Distribution]) {
+pub fn show_rows(
+    ui: &Dashboard,
+    distro_model: &Rc<VecModel<DistroRow>>,
+    all: &[Distribution],
+    systems: &HashMap<String, DistroSystem>,
+) {
     let names: Vec<SharedString> = all.iter().map(|row| row.name.as_str().into()).collect();
     let selected = ui.get_management_name();
     let model = ui.get_management_names();
@@ -269,34 +389,26 @@ pub fn show_rows(ui: &Dashboard, all: &[Distribution]) {
         ui.set_management_name(if index >= 0 { selected } else { SharedString::default() });
     }
     let query = ui.get_query().trim().to_lowercase();
-    let systems = ui.get_distro_systems();
-    let lookup = |name: &str| -> Option<(String, String)> {
-        for i in 0..systems.row_count() {
-            let row = systems.row_data(i)?;
-            if row.name.as_str().eq_ignore_ascii_case(name) {
-                return Some((row.id.to_string(), row.pretty.to_string()));
-            }
-        }
-        None
-    };
     let rows: Vec<_> = all
         .iter()
         .filter(|item| item.name.to_lowercase().contains(&query))
         .map(|item| {
-            let probe = lookup(&item.name);
-            let (os_id, pretty) = probe.clone().unwrap_or_else(|| (String::new(), String::new()));
+            let probe = systems.get(&item.name.to_ascii_lowercase());
+            let (os_id, pretty) = probe
+                .map(|s| (s.id.as_str(), s.pretty_name.as_str()))
+                .unwrap_or(("", ""));
             let icon_id = if os_id.is_empty() {
                 guess_id_from_name(&item.name)
             } else {
-                os_id.clone()
+                os_id.to_owned()
             };
             let (mark, tint) = palette_for(&icon_id);
             let disk_size = match (item.vhdx_allocated_bytes, item.vhdx_bytes) {
                 (Some(alloc), Some(logical)) if alloc.saturating_add(1024 * 1024) < logical => {
-                    format!("{} / {}", human_bytes(alloc), human_bytes(logical))
+                    format!("{} / {}", format_bytes(alloc), format_bytes(logical))
                 }
-                (Some(alloc), _) => human_bytes(alloc),
-                (None, Some(logical)) => human_bytes(logical),
+                (Some(alloc), _) => format_bytes(alloc),
+                (None, Some(logical)) => format_bytes(logical),
                 (None, None) => String::new(),
             };
             DistroRow {
@@ -327,147 +439,20 @@ pub fn show_rows(ui: &Dashboard, all: &[Distribution]) {
     ui.set_distro_count(all.len() as i32);
     ui.set_running_count(all.iter().filter(|item| item.running == Some(true)).count() as i32);
     ui.set_unknown_count(all.iter().filter(|item| item.running.is_none()).count() as i32);
-    ui.set_distros(slint::ModelRc::new(VecModel::from(rows)));
-}
 
-pub fn run_advanced<F, T>(ui: &Dashboard, name: &str, refresh: bool, work: F, after: T)
-where
-    F: FnOnce() -> Result<Feedback, String> + Send + 'static,
-    T: FnOnce(&Dashboard) + Send + 'static,
-{
-    let Some(window) = ui.as_weak().upgrade() else { return };
-    if !can_run_light(&window, name) {
-        window.set_advanced_notice_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
-        return;
+    let existing = distro_model.row_count();
+    let common = existing.min(rows.len());
+    for (i, new_row) in rows.iter().take(common).enumerate() {
+        if distro_model.row_data(i).as_ref() != Some(new_row) {
+            distro_model.set_row_data(i, new_row.clone());
+        }
     }
-    window.set_busy(true);
-    window.set_light_busy(true);
-    window.set_confirmation_mismatch(false);
-    window.set_advanced_notice_text(Feedback::key("manage.working", &[]).into());
-    let reply = ui.as_weak();
-    let target = name.to_owned();
-    std::thread::spawn(move || {
-        let result = work();
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(window) = reply.upgrade() else { return };
-            let success = result.is_ok();
-            let source = result.unwrap_or_else(|error| Feedback::raw(&error));
-            window.set_unregistering("".into());
-            if window.get_advanced_distro().eq_ignore_ascii_case(&target) {
-                window.set_advanced_notice_text(source.into());
-                if success {
-                    after(&window);
-                }
-            }
-            finish_light(&window, success && refresh);
-        });
-    });
-}
-
-pub fn wire_editor_callbacks(
-    ui: &Dashboard,
-    prefs: &Rc<RefCell<AppPrefs>>,
-    preferences: &Path,
-    detected: &[wsl_core::EditorInfo],
-    submit: &Rc<dyn Fn(ManagementRequest)>,
-) {
-    let detected = detected.to_vec();
-    let prefs_select = Rc::clone(prefs);
-    let path_select = preferences.to_path_buf();
-    let ui_select = ui.as_weak();
-    let detected_select = detected.clone();
-    ui.on_select_editor_option(move |index| {
-        let Some(window) = ui_select.upgrade() else { return };
-        let new_path = if index <= 0 {
-            String::new()
-        } else if let Some(editor) = detected_select.get((index - 1) as usize) {
-            editor.path.to_string_lossy().into_owned()
-        } else {
-            return;
-        };
-        window.set_vscode_path(new_path.as_str().into());
-        let mut guard = prefs_select.borrow_mut();
-        guard.editor_path = new_path;
-        let notice = match guard.save(&path_select) {
-            Ok(()) => {
-                refresh_editor_options(&window, &detected_select, &guard.editor_path);
-                if guard.editor_path.is_empty() {
-                    Feedback::key("editor.reset_auto", &[])
-                } else {
-                    let label = detected_select
-                        .get((index - 1) as usize)
-                        .map_or("Editor", |e| e.name);
-                    Feedback::key("editor.default_saved", &[("editor", label)])
-                }
-            }
-            Err(error) => Feedback::key("theme.save_failed", &[("error", &error.to_string())]),
-        };
-        window.set_light_notice_text(notice.into());
-    });
-
-    let prefs_save = Rc::clone(prefs);
-    let path_save = preferences.to_path_buf();
-    let ui_save = ui.as_weak();
-    let detected_save = detected.clone();
-    ui.on_save_editor_path(move |raw_path| {
-        let Some(window) = ui_save.upgrade() else { return };
-        let trimmed = raw_path.trim().to_owned();
-        let notice = if trimmed.is_empty() {
-            let mut guard = prefs_save.borrow_mut();
-            guard.editor_path.clear();
-            match guard.save(&path_save) {
-                Ok(()) => {
-                    refresh_editor_options(&window, &detected_save, "");
-                    Feedback::key("editor.reset_auto", &[])
-                }
-                Err(error) => Feedback::key("theme.save_failed", &[("error", &error.to_string())]),
-            }
-        } else {
-            let candidate = Path::new(&trimmed);
-            match (candidate.is_file(), wsl_core::editor_display_name(candidate)) {
-                (true, Some(name)) => {
-                    let mut guard = prefs_save.borrow_mut();
-                    guard.editor_path = trimmed.clone();
-                    match guard.save(&path_save) {
-                        Ok(()) => {
-                            refresh_editor_options(&window, &detected_save, &trimmed);
-                            Feedback::key("editor.default_saved", &[("editor", name)])
-                        }
-                        Err(error) => {
-                            Feedback::key("theme.save_failed", &[("error", &error.to_string())])
-                        }
-                    }
-                }
-                _ => Feedback::key("editor.invalid", &[]),
-            }
-        };
-        window.set_light_notice_text(notice.into());
-    });
-
-    let prefs_open = Rc::clone(prefs);
-    let submit_open = Rc::clone(submit);
-    ui.on_open_preferred_editor(move |distro| {
-        let preferred = prefs_open.borrow().editor_path.clone();
-        let trimmed = preferred.trim();
-        let request = if trimmed.is_empty() {
-            ManagementRequest {
-                op: TaskOp::OpenEditor,
-                name: distro,
-                first: "".into(),
-                second: "".into(),
-                third: "".into(),
-            }
-        } else {
-            ManagementRequest {
-                op: TaskOp::OpenEditorAt,
-                name: distro,
-                first: trimmed.into(),
-                second: "".into(),
-                third: "".into(),
-            }
-        };
-        submit_open(request);
-    });
+    for new_row in rows.iter().skip(common) {
+        distro_model.push(new_row.clone());
+    }
+    while distro_model.row_count() > rows.len() {
+        distro_model.remove(distro_model.row_count() - 1);
+    }
 }
 
 pub fn set_catalog(window: &Dashboard, items: Vec<(String, String)>) {
@@ -478,20 +463,14 @@ pub fn set_catalog(window: &Dashboard, items: Vec<(String, String)>) {
     window.set_catalog(slint::ModelRc::new(VecModel::from(rows)));
 }
 
-pub fn set_systems(window: &Dashboard, list: &[(String, wsl_core::DistroSystem)]) {
-    let rows: Vec<SystemRow> = list
-        .iter()
-        .map(|(n, s)| SystemRow {
-            name: n.clone().into(),
-            id: s.id.clone().into(),
-            pretty: s.pretty_name.clone().into(),
-        })
-        .collect();
-    window.set_distro_systems(slint::ModelRc::new(VecModel::from(rows)));
-}
-
-pub fn set_localized_default_notice(window: &Dashboard) {
-    window.set_home_notice_text(Localized::default());
+pub fn build_editor_request(distro: SharedString, preferred: &str) -> ManagementRequest {
+    ManagementRequest {
+        op: crate::task_op::TaskOp::OpenEditor,
+        name: distro,
+        first: preferred.trim().into(),
+        second: "".into(),
+        third: "".into(),
+    }
 }
 
 fn guess_id_from_name(name: &str) -> String {

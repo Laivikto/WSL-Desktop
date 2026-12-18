@@ -1,6 +1,6 @@
 import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { BrandBadge, QuietControl } from "../components.slint";
-import { DistroRow, Localized, Theme } from "../types.slint";
+import { AppState, DistroRow, Theme } from "../types.slint";
 
 export component InstancesPage inherits VerticalLayout {
     spacing: 12px;
@@ -10,9 +10,8 @@ export component InstancesPage inherits VerticalLayout {
     in property <bool> failed;
     in property <bool> home-loading;
     in property <string> message;
-    in property <string> home-notice;
+    in-out property <string> home-notice;
     in-out property <bool> home-error;
-    in-out property <Localized> home-notice-text;
     in-out property <string> pending-stop;
     in-out property <bool> pending-restart;
     in-out property <string> file-panel-distro;
@@ -21,12 +20,10 @@ export component InstancesPage inherits VerticalLayout {
     in-out property <string> default-user-input;
     in-out property <string> unregister-confirm;
     in-out property <bool> confirmation-mismatch;
-    in-out property <Localized> advanced-notice-text;
-    in property <string> advanced-notice;
+    in-out property <string> advanced-notice;
     in-out property <bool> unregister-armed;
     in property <string> editor-label;
 
-    pure callback is-available(string) -> bool;
     callback start(string);
     callback stop(string);
     callback restart(string);
@@ -47,7 +44,7 @@ export component InstancesPage inherits VerticalLayout {
         Button {
             text: "×";
             clicked => {
-                root.home-notice-text = { zh: "", en: "", ja: "" };
+                root.home-notice = "";
                 root.home-error = false;
             }
         }
@@ -87,7 +84,7 @@ export component InstancesPage inherits VerticalLayout {
             Button {
                 text: root.pending-restart ? @tr("确认重启") : @tr("确认停止");
                 primary: true;
-                enabled: root.is-available(root.pending-stop);
+                enabled: AppState.available(root.pending-stop);
                 clicked => {
                     if root.pending-restart { root.restart(root.pending-stop); } else { root.stop(root.pending-stop); }
                     root.pending-stop = ""; root.pending-restart = false;
@@ -150,7 +147,7 @@ export component InstancesPage inherits VerticalLayout {
                                     text: row.running ? @tr("停止") : @tr("启动");
                                     min-width: 60px; height: 36px;
                                     primary: row.state-known && !row.running;
-                                    enabled: row.state-known && root.is-available(row.name);
+                                    enabled: row.state-known && AppState.available(row.name);
                                     clicked => {
                                         if row.running { root.pending-stop = row.name; root.pending-restart = false; }
                                         else { root.start(row.name); }
@@ -158,7 +155,7 @@ export component InstancesPage inherits VerticalLayout {
                                 }
                                 Button {
                                     text: @tr("文件"); min-width: 60px; height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => {
                                         root.file-panel-distro = root.file-panel-distro == row.name ? "" : row.name;
                                         root.file-panel-path = "/";
@@ -166,7 +163,7 @@ export component InstancesPage inherits VerticalLayout {
                                 }
                                 Button {
                                     text: @tr("终端"); min-width: 60px; height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => { root.terminal(row.name); }
                                 }
                             }
@@ -175,29 +172,29 @@ export component InstancesPage inherits VerticalLayout {
                                 Button {
                                     text: root.editor-label != "" ? root.editor-label : @tr("编辑器");
                                     height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => { root.open-editor(row.name); }
                                 }
                                 if !row.os-known : Button {
                                     text: @tr("识别系统"); min-width: 78px; height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => { root.probe-system(row.name); }
                                 }
                                 if row.running : Button {
                                     text: @tr("重启"); min-width: 60px; height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => { root.pending-stop = row.name; root.pending-restart = true; }
                                 }
                                 Button {
                                     text: root.advanced-distro == row.name ? @tr("收起") : @tr("管理");
                                     min-width: 60px; height: 36px;
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     clicked => {
                                         root.advanced-distro = root.advanced-distro == row.name ? "" : row.name;
                                         root.unregister-confirm = "";
                                         root.unregister-armed = false;
                                         root.confirmation-mismatch = false;
-                                        root.advanced-notice-text = {zh: "", en: "", ja: ""};
+                                        root.advanced-notice = "";
                                         root.default-user-input = "";
                                     }
                                 }
@@ -239,12 +236,12 @@ export component InstancesPage inherits VerticalLayout {
                             LineEdit {
                                 horizontal-stretch: 1;
                                 height: 32px;
-                                text <=> root.file-panel-path; enabled: root.is-available(row.name);
+                                text <=> root.file-panel-path; enabled: AppState.available(row.name);
                                 placeholder-text: @tr("/home/user 或 /etc/nginx");
                                 accepted => { root.open-files-at(row.name, root.file-panel-path); }
                             }
                             Button {
-                                text: @tr("打开"); enabled: root.is-available(row.name);
+                                text: @tr("打开"); enabled: AppState.available(row.name);
                                 primary: true;
                                 height: 32px;
                                 clicked => { root.open-files-at(row.name, root.file-panel-path); }
@@ -266,7 +263,7 @@ export component InstancesPage inherits VerticalLayout {
                                     vertical-alignment: center;
                                 }
                                 jump := TouchArea {
-                                    enabled: root.is-available(row.name);
+                                    enabled: AppState.available(row.name);
                                     mouse-cursor: pointer;
                                     clicked => {
                                         root.file-panel-path = p;
@@ -299,7 +296,7 @@ export component InstancesPage inherits VerticalLayout {
                             Button {
                                 text: row.is-default ? @tr("已是默认发行版") : @tr("设为默认");
                                 height: 30px;
-                                enabled: root.is-available(row.name) && !row.is-default;
+                                enabled: AppState.available(row.name) && !row.is-default;
                                 clicked => { root.make-default(row.name); }
                             }
                         }
@@ -316,12 +313,12 @@ export component InstancesPage inherits VerticalLayout {
                             }
                             Button {
                                 text: @tr("读取"); height: 30px;
-                                enabled: root.is-available(row.name);
+                                enabled: AppState.available(row.name);
                                 clicked => { root.read-default-user(row.name); }
                             }
                             Button {
                                 text: @tr("保存"); height: 30px;
-                                enabled: root.is-available(row.name) && root.default-user-input != "";
+                                enabled: AppState.available(row.name) && root.default-user-input != "";
                                 clicked => { root.save-default-user(row.name, root.default-user-input); }
                             }
                             Rectangle { horizontal-stretch: 1; }
@@ -344,7 +341,7 @@ export component InstancesPage inherits VerticalLayout {
                             Button {
                                 text: root.unregister-armed ? @tr("确认注销") : @tr("注销发行版");
                                 height: 30px;
-                                enabled: root.is-available(row.name);
+                                enabled: AppState.available(row.name);
                                 clicked => {
                                     if root.unregister-armed {
                                         if root.unregister-confirm == row.name {
@@ -358,7 +355,7 @@ export component InstancesPage inherits VerticalLayout {
                                         root.unregister-armed = true;
                                         root.unregister-confirm = "";
                                         root.confirmation-mismatch = false;
-                                        root.advanced-notice-text = {zh: "", en: "", ja: ""};
+                                        root.advanced-notice = "";
                                     }
                                 }
                             }

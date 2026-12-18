@@ -47,6 +47,9 @@ pub fn render(language: u8, id: &str, args: &[(&str, &str)]) -> String {
         2 => ja,
         _ => zh,
     };
+    if args.is_empty() {
+        return template.to_owned();
+    }
     let mut text = template.to_owned();
     for (key, value) in args {
         text = text.replace(&format!("{{{key}}}"), value);
@@ -141,11 +144,11 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("无法读取离线压缩进程退出状态。", "Could not read the exit status of offline VHDX compaction.", "オフライン VHDX 圧縮プロセスの終了コードを読み取れません。"),
     ("任务已取消，已中断当前操作。", "Task cancelled and aborted the current operation.", "タスクをキャンセルし、現在の操作を中断しました。"),
     ("正在停止发行版并启用稀疏 VHDX", "Stopping the distribution and enabling sparse VHDX", "ディストリビューションを停止し、スパース VHDX を有効にしています"),
-    ("正在发行版内执行 fstrim 释放空闲块", "Releasing unused blocks inside the distribution (fstrim)", "ディストリビューション内で fstrim を実行して未使用ブロックを解放しています"),
     ("正在停止发行版以准备离线压缩 VHDX", "Stopping the distribution before offline VHDX compaction", "オフライン VHDX 圧縮のためディストリビューションを停止しています"),
     ("正在离线压缩虚拟磁盘（VHDX）", "Compacting virtual disk (VHDX) offline", "仮想ディスク（VHDX）をオフラインで圧縮しています"),
     ("正在停止发行版并核对磁盘占用", "Stopping the distribution and verifying disk usage", "ディストリビューションを停止してディスク使用量を確認しています"),
     ("正在发行版内释放未使用的数据块（fstrim）", "Releasing unused blocks inside the distribution (fstrim)", "ディストリビューション内の未使用ブロックを解放しています（fstrim）"),
+    // Historical compatibility for tasks.json entries written by v0.3.7.
     ("正在停止发行版并启用稀疏 VHDX 回收空间", "Stopping the distribution and enabling sparse VHDX reclaim", "ディストリビューションを停止し、スパース VHDX による領域解放を実行しています"),
     ("无法确认源发行版的 WSL 版本。", "Could not determine the source distribution's WSL version.", "移行元のディストリビューションの WSL バージョンを確認できませんでした。"),
     ("请输入完整的绝对路径。", "Enter an absolute path.", "絶対パスを入力してください。"),
@@ -215,15 +218,9 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("WSL 正在导出发行版",
         "WSL is exporting the distribution",
         "WSL がディストリビューションをエクスポートしています"),
-    ("正在压缩备份",
-        "Compressing the backup",
-        "バックアップを圧縮しています"),
     ("WSL 正在流式导出并压缩",
         "Exporting and compressing the WSL stream",
         "WSL のエクスポートをストリーミング圧縮しています"),
-    ("正在解压备份",
-        "Decompressing the backup",
-        "バックアップを展開しています"),
     ("正在复制 VHDX 磁盘",
         "Copying the VHDX disk",
         "VHDX ディスクをコピーしています"),
@@ -302,7 +299,6 @@ const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
     ("当前 WSL 配置：", "Current WSL setting: ", "現在の WSL 設定："),
     ("SSH 未进入运行状态：", "SSH did not start: ", "SSH を起動できません："),
     ("SSH 尚未确认关闭：", "SSH shutdown unconfirmed: ", "SSH の停止を確認できません："),
-    ("已向 VS Code 发出连接请求。无法确认 WSL 扩展：", "VS Code launched. Could not verify the WSL extension: ", "VS Code を起動しました。WSL 拡張機能を確認できません："),
     ("导入未完成。请检查 WSL 注册状态和目标目录后再重试。", "Import incomplete. Check registration and destination before retrying.", "インポート未完了です。登録状態と保存先を確認してください。"),
     ("连接成功 · ", "Connected · ", "接続成功 · "),
     ("目标已响应，但不支持 HEAD 探测 · ", "The server responded but does not support HEAD · ", "サーバーは応答しましたが、HEAD に対応していません · "),
@@ -382,6 +378,7 @@ fn render_task_result(language: u8, message: &str) -> Option<String> {
             }
         }
     }
+    // Historical compatibility for v0.3.7 VHDX reclaim messages in tasks.json.
     if let Some(rest) = status.strip_prefix("空间回收已完成：VHDX ") {
         if let Some((sizes, freed)) = rest.strip_suffix("）。").and_then(|s| s.split_once("（释放 ")) {
             return Some(if language == 2 {
@@ -417,32 +414,127 @@ pub fn notice(message: &str) -> String {
     render_notice(language_index(), message)
 }
 
-/// Keep each UI message independent of the language active on a worker thread.
+/// Lazy UI notice rendered only for the currently active language.
 #[derive(Clone, Debug, Default)]
-pub struct Feedback(pub [String; 3]);
+pub enum Notice {
+    #[default]
+    Empty,
+    Raw(String),
+    Key {
+        id: &'static str,
+        args: Vec<(&'static str, String)>,
+    },
+    Error {
+        id: &'static str,
+        error: String,
+    },
+    Progress {
+        stage: &'static str,
+        done: u64,
+        total: Option<u64>,
+        speed: Option<u64>,
+    },
+    Composite(Vec<Notice>),
+    Diagnostic(Vec<(&'static str, Result<String, String>)>),
+    DistroRegistered {
+        name: String,
+        version: Option<u8>,
+    },
+}
 
-impl Feedback {
-    pub fn new(render: impl Fn(u8) -> String) -> Self {
-        Self([0, 1, 2].map(render))
-    }
-
-    pub fn key(id: &str, args: &[(&str, &str)]) -> Self {
-        Self::new(|lang| render(lang, id, args))
+impl Notice {
+    pub fn key(id: &'static str, args: &[(&'static str, &str)]) -> Self {
+        Self::Key {
+            id,
+            args: args.iter().map(|&(k, v)| (k, v.to_owned())).collect(),
+        }
     }
 
     pub fn raw(source: &str) -> Self {
-        Self::new(|lang| render_notice(lang, source))
+        if source.is_empty() {
+            Self::Empty
+        } else {
+            Self::Raw(source.to_owned())
+        }
     }
 
-    pub fn error(id: &str, error: &str) -> Self {
-        Self::new(|lang| render(lang, id, &[("error", &render_notice(lang, error))]))
+    pub fn error(id: &'static str, error: &str) -> Self {
+        Self::Error {
+            id,
+            error: error.to_owned(),
+        }
     }
-}
 
-impl From<Feedback> for crate::Localized {
-    fn from(value: Feedback) -> Self {
-        let [zh, en, ja] = value.0;
-        Self { zh: zh.into(), en: en.into(), ja: ja.into() }
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn render_current(&self) -> String {
+        self.render(language_index())
+    }
+
+    pub fn render(&self, lang: u8) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Raw(source) => render_notice(lang, source),
+            Self::Key { id, args } => {
+                let refs: Vec<(&str, &str)> =
+                    args.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                render(lang, id, &refs)
+            }
+            Self::Error { id, error } => {
+                let translated = render_notice(lang, error);
+                render(lang, id, &[("error", &translated)])
+            }
+            Self::Progress { stage, done, total, speed } => {
+                let stage = render_notice(lang, stage);
+                let fraction = total
+                    .filter(|&t| t > 0)
+                    .map_or(-1.0, |t| (*done as f32 / t as f32).min(1.0));
+                let speed_text = speed
+                    .filter(|&s| s > 0)
+                    .map_or(String::new(), |s| format!(" · {}/s", wsl_core::format_bytes(s)));
+                if fraction >= 0.0 {
+                    format!("{stage} · {:.0}%{speed_text}", fraction * 100.0)
+                } else if *done > 0 {
+                    render(
+                        lang,
+                        "task.processed",
+                        &[
+                            ("stage", &stage),
+                            ("amount", &wsl_core::format_bytes(*done)),
+                            ("speed", &speed_text),
+                        ],
+                    )
+                } else {
+                    stage
+                }
+            }
+            Self::Composite(parts) => parts
+                .iter()
+                .map(|part| part.render(lang))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Diagnostic(report) => report
+                .iter()
+                .map(|(flag, output)| {
+                    let text = output.as_ref().map_or_else(
+                        |error| render_notice(lang, error),
+                        |text| text.trim().to_owned(),
+                    );
+                    format!("wsl {flag}\n{text}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            Self::DistroRegistered { name, version } => {
+                let ver = version.map_or_else(
+                    || render(lang, "task.version_unknown", &[]),
+                    |v| format!("WSL {v}"),
+                );
+                render(lang, "task.registered", &[("name", name), ("version", &ver)])
+            }
+        }
     }
 }
 
@@ -558,9 +650,6 @@ pub fn render_notice(language: u8, message: &str) -> String {
         let warning = if ja { "一時アーカイブの記録を更新できません：" } else { "Could not update temporary archive record: " };
         return format!("{}\n{warning}{error}", render_notice(language, result));
     }
-    if let Some((path, status)) = message.strip_prefix("已用 ").and_then(|s| s.rsplit_once(" 向 VS Code 发出连接请求")) {
-        return format!("{path} · {}", render_notice(language, &format!("已向 VS Code 发出连接请求{status}")));
-    }
     if let Some((name, original)) = message.strip_prefix('「')
         .and_then(|s| s.strip_suffix("」仍保留，请核对文件与默认用户。"))
         .and_then(|s| s.split_once("」已在新位置通过启动校验。原实例「")) {
@@ -603,7 +692,7 @@ pub fn render_notice(language: u8, message: &str) -> String {
             ("监听信息暂不可用：", "Listener details unavailable: ", "待受情報を取得できません："),
             ("未能读取监听地址，请确认 ss 或 ip 命令可用，并且 SSH 服务已启动。", "Check that ss or ip is available and the SSH service is running.", "ss または ip が使用可能で SSH サービスが起動しているか確認してください。"),
             ("从 Windows 用 ssh 用户名@地址 连接；能否跨主机访问还取决于 WSL 网络模式与主机防火墙。", "Connect from Windows with ssh user@address. Remote access depends on WSL networking and the host firewall.", "Windows から ssh ユーザー名@アドレス で接続します。外部からの接続は WSL ネットワークとホストのファイアウォールに依存します。"),
-            ("注册目录：", "Registered directory: ", "登録先："), ("VHDX 文件长度：", "VHDX size: ", "VHDX サイズ："),
+            ("注册目录：", "Registered directory: ", "登録先："),
             ("磁盘实际占用：", "Allocated on disk: ", "実ディスク使用量："),
             ("（逻辑上限 ", " (logical cap ", "（論理上限 "),
             ("，稀疏模式）", ", sparse)", "・スパース）"),
@@ -647,337 +736,357 @@ pub fn render_notice(language: u8, message: &str) -> String {
     render_task_result(language, message).unwrap_or_else(|| message.to_owned())
 }
 
-/// Look up the three renderings of one message.
+const ENTRIES: &[(&str, &str, &str, &str)] = &[
+    (
+        "cancel.cleaning",
+        "正在取消，清理临时文件…",
+        "Cancelling and cleaning up temporary files…",
+        "キャンセル中。一時ファイルを削除しています…",
+    ),
+    (
+        "catalog.count",
+        "{count} 个可选发行版 · 来源为 WSL 官方目录",
+        "{count} distributions available · from the official WSL catalog",
+        "{count} 個のディストリビューション · WSL 公式カタログ由来",
+    ),
+    (
+        "catalog.failed",
+        "无法加载在线目录。\n{error}",
+        "Could not load the online catalog.\n{error}",
+        "オンラインカタログを読み込めません。\n{error}",
+    ),
+    (
+        "catalog.installing",
+        "正在安装「{name}」…",
+        "Installing “{name}”…",
+        "「{name}」をインストールしています…",
+    ),
+    (
+        "catalog.reading",
+        "正在读取 WSL 官方目录…",
+        "Reading the official WSL catalog…",
+        "WSL 公式カタログを読み込んでいます…",
+    ),
+    ("dialog.filter_archive", "压缩归档", "Compressed archive", "圧縮アーカイブ"),
+    ("dialog.filter_backup", "WSL 备份", "WSL backup", "WSL バックアップ"),
+    ("dialog.filter_tar", "TAR 归档", "TAR archive", "TAR アーカイブ"),
+    ("dialog.filter_vscode", "支持的编辑器", "Supported Editors", "対応エディター"),
+    (
+        "dialog.name_install",
+        "WSL-新发行版",
+        "WSL-New-Distro",
+        "WSL-新規ディストリビューション",
+    ),
+    ("dialog.name_move", "WSL-移入", "WSL-Moved", "WSL-移動先"),
+    ("dialog.name_new", "WSL-新实例", "WSL-New", "WSL-新規"),
+    ("dialog.pick_backup", "选择备份文件", "Choose a backup file", "バックアップファイルを選択"),
+    ("dialog.pick_code", "选择编辑器可执行文件", "Choose Editor Executable", "エディターの実行ファイルを選択"),
+    (
+        "dialog.pick_install_parent",
+        "选择安装目录的上级文件夹",
+        "Choose the parent folder for the installation",
+        "インストール先の親フォルダーを選択",
+    ),
+    ("dialog.pick_log_dir", "选择日志目录", "Choose the log folder", "ログフォルダーを選択"),
+    (
+        "dialog.pick_parent",
+        "选择新目录的上级文件夹",
+        "Choose the parent folder for the new directory",
+        "新しいディレクトリの親フォルダーを選択",
+    ),
+    ("dialog.save_backup", "保存 WSL 备份", "Save a WSL backup", "WSL バックアップを保存"),
+    (
+        "distro.made_default",
+        "「{target}」已设为默认发行版。直接运行 wsl 将进入该实例。",
+        "“{target}” is now the default distribution. Running wsl enters it directly.",
+        "「{target}」を既定のディストリビューションに設定しました。wsl を実行するとこのインスタンスに入ります。",
+    ),
+    (
+        "distro.unregistered",
+        "「{target}」已注销并从 WSL 移除。",
+        "“{target}” was unregistered and removed from WSL.",
+        "「{target}」の登録を解除し、WSL から削除しました。",
+    ),
+    ("editor.auto", "自动检测", "Auto-detect", "自動検出"),
+    ("editor.custom", "自定义路径", "Custom path", "カスタムパス"),
+    (
+        "editor.default_saved",
+        "已将「{editor}」设为默认编辑器。",
+        "Set “{editor}” as the default editor.",
+        "「{editor}」を既定のエディターに設定しました。",
+    ),
+    (
+        "editor.invalid",
+        "请选择有效的受支持编辑器可执行文件。",
+        "Select a valid supported editor executable.",
+        "有効な対応エディターの実行ファイルを選択してください。",
+    ),
+    (
+        "editor.reset_auto",
+        "已恢复自动检测默认编辑器。",
+        "Restored automatic default editor detection.",
+        "既定のエディター設定を自動検出に戻しました。",
+    ),
+    (
+        "hermes.checking",
+        "正在检测专用实例…",
+        "Checking the dedicated instance…",
+        "専用インスタンスを確認しています…",
+    ),
+    (
+        "hermes.installing",
+        "正在安装 Hermes…",
+        "Installing Hermes…",
+        "Hermes をインストールしています…",
+    ),
+    (
+        "hermes.starting_panel",
+        "正在启动本机配置面板…",
+        "Starting the local configuration panel…",
+        "ローカル設定パネルを起動しています…",
+    ),
+    (
+        "hermes.stopping_panel",
+        "正在停止本机配置面板…",
+        "Stopping the local configuration panel…",
+        "ローカル設定パネルを停止しています…",
+    ),
+    ("kind.backup", "备份发行版", "Back up distribution", "ディストリビューションをバックアップ"),
+    ("kind.clone", "克隆发行版", "Clone distribution", "ディストリビューションを複製"),
+    (
+        "kind.compact",
+        "回收磁盘空间（离线压缩）",
+        "Reclaim disk space (offline compact)",
+        "ディスク領域を解放（オフライン圧縮）",
+    ),
+    (
+        "kind.compact_sparse",
+        "回收磁盘空间（稀疏模式）",
+        "Reclaim disk space (sparse)",
+        "ディスク領域を解放（スパース）",
+    ),
+    ("kind.hermes_env", "创建 Hermes 环境", "Create Hermes environment", "Hermes 環境を作成"),
+    ("kind.hermes_install", "安装 Hermes", "Install Hermes", "Hermes をインストール"),
+    ("kind.install", "在线安装", "Online install", "オンラインインストール"),
+    ("kind.migrate", "搬迁 WSL 1", "Migrate WSL 1", "WSL 1 を移行"),
+    ("kind.move", "移动发行版", "Move distribution", "ディストリビューションを移動"),
+    ("kind.resize", "扩容虚拟磁盘", "Resize virtual disk", "仮想ディスクを拡張"),
+    ("kind.restore", "还原发行版", "Restore distribution", "ディストリビューションを復元"),
+    (
+        "logs.cleaned",
+        "清理完成。删除 {count} 个旧日志，释放 {bytes} 字节。",
+        "Cleanup finished. Removed {count} old logs, freeing {bytes} bytes.",
+        "クリーンアップ完了。古いログを {count} 件削除し、{bytes} バイトを解放しました。",
+    ),
+    ("logs.empty", "日志目录中暂无运行日志。", "No application logs were found.", "実行ログが見つかりません。"),
+    (
+        "logs.error",
+        "日志管理失败：{error}",
+        "Log management failed: {error}",
+        "ログ管理に失敗しました：{error}",
+    ),
+    (
+        "logs.history_copied",
+        "设置已保存。旧日志已复制 {copied} 个，同名跳过 {skipped} 个，失败 {failed} 个。原件仍在旧目录。",
+        "Settings saved. Copied {copied} logs, skipped {skipped} existing names, and encountered {failed} failures. Originals remain in the old folder.",
+        "設定を保存しました。{copied} 件をコピーし、同名の {skipped} 件をスキップしました。失敗は {failed} 件です。元のログは旧フォルダーに残っています。",
+    ),
+    (
+        "logs.open_failed",
+        "无法打开日志目录：{error}",
+        "Could not open the log folder: {error}",
+        "ログフォルダーを開けません：{error}",
+    ),
+    (
+        "logs.saved",
+        "日志设置已保存，新日志将写入所选目录。",
+        "Log settings saved. New logs will be written to the selected folder.",
+        "ログ設定を保存しました。新しいログは選択したフォルダーに書き込まれます。",
+    ),
+    (
+        "logs.summary_detail",
+        "级别 {level} · 单文件上限 {size} MiB · 上次清理 {last} · 下次计划 {next}",
+        "Level {level} · {size} MiB per file · last cleanup {last} · next {next}",
+        "レベル {level} · 1 ファイルあたり {size} MiB · 前回のクリーンアップ {last} · 次回 {next}",
+    ),
+    (
+        "logs.summary_first",
+        "级别 {level} · 单文件上限 {size} MiB · 首次自动清理将在启动或后台检查时执行。",
+        "Level {level} · {size} MiB per file · the first automatic cleanup runs at startup or during a background check.",
+        "レベル {level} · 1 ファイルあたり {size} MiB · 最初の自動クリーンアップは起動時またはバックグラウンド確認時に実行されます。",
+    ),
+    ("logs.unknown_time", "未知", "unknown", "不明"),
+    (
+        "manage.failed",
+        "操作未完成：{error}",
+        "Operation could not be completed: {error}",
+        "操作を完了できませんでした：{error}",
+    ),
+    ("manage.working", "正在处理，请等待…", "Working, please wait…", "処理中です。お待ちください…"),
+    ("mcp.copied", "配置已复制到剪贴板。", "Configuration copied to the clipboard.", "設定をクリップボードにコピーしました。"),
+    (
+        "mcp.copy_failed",
+        "无法复制到剪贴板：{error}",
+        "Could not copy to the clipboard: {error}",
+        "クリップボードにコピーできません：{error}",
+    ),
+    (
+        "probe.failed",
+        "无法读取系统信息：{error}",
+        "Could not read system information: {error}",
+        "システム情報を読み取れません：{error}",
+    ),
+    (
+        "probe.reading",
+        "正在读取「{target}」的系统信息…",
+        "Reading system information for “{target}”…",
+        "「{target}」のシステム情報を読み取っています…",
+    ),
+    (
+        "probe.recognized",
+        "已识别「{target}」：{name}",
+        "Identified “{target}”: {name}",
+        "「{target}」を識別しました：{name}",
+    ),
+    (
+        "probe.starting",
+        "正在启动「{target}」并读取系统信息…",
+        "Starting “{target}” to read its system information…",
+        "「{target}」を起動してシステム情報を読み取っています…",
+    ),
+    ("proxy.checking", "正在检查连接…", "Checking the connection…", "接続を確認しています…"),
+    (
+        "proxy.read_failed",
+        "无法读取代理设置：{error}",
+        "Could not read proxy settings: {error}",
+        "プロキシ設定を読み取れません：{error}",
+    ),
+    ("proxy.reading", "正在读取或保存设置…", "Reading or saving settings…", "設定を読み取りまたは保存しています…"),
+    (
+        "proxy.saved",
+        "应用测试代理已保存。可点击「测试连接」验证。",
+        "The proxy for connection tests was saved. Use “Test connection” to verify it.",
+        "接続テスト用プロキシを保存しました。「接続テスト」で確認できます。",
+    ),
+    ("queue.added", "已加入队列 · {count} 项", "Added to the queue · {count} tasks", "キューに追加しました · {count} 件"),
+    ("queue.cancelled", "任务已取消，队列已暂停。", "Task cancelled. Queue paused.", "タスクをキャンセルし、キューを一時停止しました。"),
+    (
+        "queue.cannot_start",
+        "无法开始这项任务，队列已暂停。详情请查看上方任务结果。",
+        "This task could not start, so the queue is paused. See the result above for details.",
+        "このタスクを開始できなかったため、キューを一時停止しました。詳細は上の結果を確認してください。",
+    ),
+    ("queue.job_failed", "任务执行失败，队列已暂停。", "The task failed. The queue is paused.", "タスクに失敗したため、キューを一時停止しました。"),
+    (
+        "task.advice_backup",
+        "若备份文件已存在，请先核对文件完整性，再决定是否用新文件名重试。",
+        "If the backup file already exists, verify its integrity before deciding whether to retry with a new name.",
+        "バックアップファイルが既に存在する場合は、整合性を確認してから新しい名前で再試行するか決めてください。",
+    ),
+    (
+        "task.advice_directory",
+        "若新实例已注册，请先核对注册目录，再从「我的发行版」检查能否启动。若只有目标目录，请先检查内容，重试时选一个新目录。",
+        "If the new instance is registered, verify its directory first, then check that it starts from “My distributions”. If only the target directory exists, inspect its contents and choose a new directory when retrying.",
+        "新しいインスタンスが登録済みなら、まず登録ディレクトリを確認し、「マイディストリビューション」から起動できるか確かめてください。対象ディレクトリだけが存在する場合は内容を確認し、再試行時に新しいディレクトリを選んでください。",
+    ),
+    (
+        "task.advice_disk",
+        "请到「资源与备份」检查当前磁盘容量，再决定是否重试。",
+        "Check current disk capacity in “Resources and backups” before deciding whether to retry.",
+        "「リソースとバックアップ」で現在のディスク容量を確認してから、再試行するか決めてください。",
+    ),
+    (
+        "task.already_recorded",
+        "这项任务已有执行记录，请在任务中心核对结果。",
+        "This task already has an execution record. Check the result in the task center.",
+        "このタスクには実行記録があります。タスクセンターで結果を確認してください。",
+    ),
+    ("task.default_location", "WSL 默认位置", "WSL default location", "WSL 既定の場所"),
+    (
+        "task.journal_unavailable",
+        "任务记录不可用：{error}",
+        "Task records are unavailable: {error}",
+        "タスク記録を利用できません：{error}",
+    ),
+    (
+        "task.lock_failed",
+        "无法取得任务锁，请确认其他 WSL Desktop 窗口没有正在执行的任务。{error}",
+        "Could not acquire the task lock. Check that no other WSL Desktop window is running a task. {error}",
+        "タスクロックを取得できません。他の WSL Desktop ウィンドウがタスクを実行していないか確認してください。{error}",
+    ),
+    (
+        "task.not_registered",
+        "当前找不到已注册的「{name}」。",
+        "The registered “{name}” could not be found.",
+        "登録済みの「{name}」が見つかりません。",
+    ),
+    (
+        "task.old_record",
+        "旧记录没有可自动核对的实例或路径信息。",
+        "This older record has no instance or path information to verify automatically.",
+        "この古い記録には自動確認できるインスタンスやパスの情報がありません。",
+    ),
+    ("task.preparing", "正在准备任务", "Preparing the task", "タスクを準備しています"),
+    ("task.processed", "{stage} · 已处理 {amount}{speed}", "{stage} · {amount} processed{speed}", "{stage} · {amount} 処理済み{speed}"),
+    (
+        "task.record_missing",
+        "找不到这条待核对记录，请刷新任务中心。",
+        "This pending record was not found. Refresh the task center.",
+        "この確認待ちの記録が見つかりません。タスクセンターを更新してください。",
+    ),
+    ("task.registered", "「{name}」已注册（{version}）。", "“{name}” is registered ({version}).", "「{name}」は登録済みです（{version}）。"),
+    ("task.registered_dir", "当前注册目录：{path}", "Current registration directory: {path}", "現在の登録ディレクトリ：{path}"),
+    (
+        "task.registration_unavailable",
+        "暂时无法读取 WSL 注册状态：{error}",
+        "WSL registration state is temporarily unavailable: {error}",
+        "WSL の登録状態を一時的に読み取れません：{error}",
+    ),
+    (
+        "task.scratch_in_use",
+        "临时归档可能仍由 WSL 使用，已保留：{path}",
+        "A temporary archive may still be in use by WSL and was kept: {path}",
+        "一時アーカイブは WSL がまだ使用している可能性があるため保持しました：{path}",
+    ),
+    (
+        "task.scratch_kept",
+        "临时归档可能仍由 WSL 使用，已保留。",
+        "A temporary archive may still be in use by WSL and was kept.",
+        "一時アーカイブは WSL がまだ使用している可能性があるため保持しました。",
+    ),
+    (
+        "task.scratch_recovered",
+        "已回收本任务创建的临时归档。",
+        "Temporary archive created by this task was reclaimed.",
+        "このタスクが作成した一時アーカイブを回収しました。",
+    ),
+    ("task.target_dir", "目标 {path}：目录存在。", "Target {path}: directory exists.", "対象 {path}：ディレクトリが存在します。"),
+    ("task.target_file", "目标 {path}：文件存在，{size} 字节。", "Target {path}: file exists, {size} bytes.", "対象 {path}：ファイルが存在します（{size} バイト）。"),
+    ("task.target_missing", "目标 {path}：路径不存在。", "Target {path}: path does not exist.", "対象 {path}：パスが存在しません。"),
+    (
+        "task.target_other",
+        "目标 {path}：路径存在，但类型不适合直接重试。",
+        "Target {path}: path exists but its type is unsuitable for a direct retry.",
+        "対象 {path}：パスは存在しますが、直接再試行するには種類が適切ではありません。",
+    ),
+    ("task.target_unreadable", "无法读取目标 {path}：{error}", "Could not read target {path}: {error}", "対象 {path} を読み取れません：{error}"),
+    ("task.version_unknown", "版本未知", "version unknown", "バージョン不明"),
+    ("theme.save_failed", "无法保存外观设置：{error}", "Could not save appearance settings: {error}", "外観設定を保存できません：{error}"),
+    ("user.current", "「{target}」的默认登录用户：{user}", "Default user for {target}: {user}", "{target} の既定ユーザー: {user}"),
+    (
+        "user.saved",
+        "「{target}」的默认登录用户已设为 {user}。重启该发行版后生效。",
+        "The default user for {target} is now {user}. Restart the distribution to apply the change.",
+        "{target} の既定ユーザーを {user} に設定しました。再起動後に適用されます。",
+    ),
+    ("user.unknown", "未能读取「{target}」的默认登录用户。", "Could not read the default user for {target}.", "{target} の既定ユーザーを取得できませんでした。"),
+];
+
+/// Look up the three renderings of one message using binary search.
 fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
-    Some(match id {
-        "dialog.name_move" => ("WSL-移入", "WSL-Moved", "WSL-移動先"),
-        "dialog.name_new" => ("WSL-新实例", "WSL-New", "WSL-新規"),
-        "dialog.name_install" => ("WSL-新发行版", "WSL-New-Distro", "WSL-新規ディストリビューション"),
-        "user.current" => ("「{target}」的默认登录用户：{user}", "Default user for {target}: {user}", "{target} の既定ユーザー: {user}"),
-        "user.unknown" => ("未能读取「{target}」的默认登录用户。", "Could not read the default user for {target}.", "{target} の既定ユーザーを取得できませんでした。"),
-        "user.saved" => ("「{target}」的默认登录用户已设为 {user}。重启该发行版后生效。", "The default user for {target} is now {user}. Restart the distribution to apply the change.", "{target} の既定ユーザーを {user} に設定しました。再起動後に適用されます。"),
-        "manage.failed" => ("操作未完成：{error}", "Operation could not be completed: {error}", "操作を完了できませんでした：{error}"),
-        "task.processed" => ("{stage} · 已处理 {amount}{speed}", "{stage} · {amount} processed{speed}", "{stage} · {amount} 処理済み{speed}"),
-        "queue.added" => ("已加入队列 · {count} 项", "Added to the queue · {count} tasks", "キューに追加しました · {count} 件"),
-        "proxy.read_failed" => (
-            "无法读取代理设置：{error}",
-            "Could not read proxy settings: {error}",
-            "プロキシ設定を読み取れません：{error}",
-        ),
-        "cancel.cleaning" => (
-            "正在取消，清理临时文件…",
-            "Cancelling and cleaning up temporary files…",
-            "キャンセル中。一時ファイルを削除しています…",
-        ),
-        "manage.working" => (
-            "正在处理，请等待…",
-            "Working, please wait…",
-            "処理中です。お待ちください…",
-        ),
-        "hermes.installing" => (
-            "正在安装 Hermes…",
-            "Installing Hermes…",
-            "Hermes をインストールしています…",
-        ),
-        // ---- native file dialogs ----
-        "dialog.pick_backup" => ("选择备份文件", "Choose a backup file", "バックアップファイルを選択"),
-        "dialog.save_backup" => ("保存 WSL 备份", "Save a WSL backup", "WSL バックアップを保存"),
-        "dialog.pick_parent" => (
-            "选择新目录的上级文件夹",
-            "Choose the parent folder for the new directory",
-            "新しいディレクトリの親フォルダーを選択",
-        ),
-        "dialog.pick_log_dir" => ("选择日志目录", "Choose the log folder", "ログフォルダーを選択"),
-        "dialog.pick_install_parent" => (
-            "选择安装目录的上级文件夹",
-            "Choose the parent folder for the installation",
-            "インストール先の親フォルダーを選択",
-        ),
-        "dialog.pick_code" => ("选择编辑器可执行文件", "Choose Editor Executable", "エディターの実行ファイルを選択"),
-        "dialog.filter_backup" => ("WSL 备份", "WSL backup", "WSL バックアップ"),
-        "dialog.filter_archive" => ("压缩归档", "Compressed archive", "圧縮アーカイブ"),
-        "dialog.filter_tar" => ("TAR 归档", "TAR archive", "TAR アーカイブ"),
-        "dialog.filter_vscode" => ("支持的编辑器", "Supported Editors", "対応エディター"),
-        "editor.auto" => ("自动检测", "Auto-detect", "自動検出"),
-        "editor.custom" => ("自定义路径", "Custom path", "カスタムパス"),
-        "editor.default_saved" => (
-            "已将「{editor}」设为默认编辑器。",
-            "Set “{editor}” as the default editor.",
-            "「{editor}」を既定のエディターに設定しました。",
-        ),
-        "editor.reset_auto" => (
-            "已恢复自动检测默认编辑器。",
-            "Restored automatic default editor detection.",
-            "既定のエディター設定を自動検出に戻しました。",
-        ),
-        "editor.invalid" => (
-            "请选择有效的受支持编辑器可执行文件。",
-            "Select a valid supported editor executable.",
-            "有効な対応エディターの実行ファイルを選択してください。",
-        ),
-        // ---- backend result text ----
-        "proxy.saved" => (
-            "应用测试代理已保存。可点击「测试连接」验证。",
-            "The proxy for connection tests was saved. Use “Test connection” to verify it.",
-            "接続テスト用プロキシを保存しました。「接続テスト」で確認できます。",
-        ),
-        "distro.made_default" => (
-            "「{target}」已设为默认发行版。直接运行 wsl 将进入该实例。",
-            "“{target}” is now the default distribution. Running wsl enters it directly.",
-            "「{target}」を既定のディストリビューションに設定しました。wsl を実行するとこのインスタンスに入ります。",
-        ),
-        "distro.unregistered" => (
-            "「{target}」已注销并从 WSL 移除。",
-            "“{target}” was unregistered and removed from WSL.",
-            "「{target}」の登録を解除し、WSL から削除しました。",
-        ),
-        "hermes.checking" => (
-            "正在检测专用实例…",
-            "Checking the dedicated instance…",
-            "専用インスタンスを確認しています…",
-        ),
-        "hermes.starting_panel" => (
-            "正在启动本机配置面板…",
-            "Starting the local configuration panel…",
-            "ローカル設定パネルを起動しています…",
-        ),
-        "hermes.stopping_panel" => (
-            "正在停止本机配置面板…",
-            "Stopping the local configuration panel…",
-            "ローカル設定パネルを停止しています…",
-        ),
-        "catalog.installing" => (
-            "正在安装「{name}」…",
-            "Installing “{name}”…",
-            "「{name}」をインストールしています…",
-        ),
-        "catalog.reading" => (
-            "正在读取 WSL 官方目录…",
-            "Reading the official WSL catalog…",
-            "WSL 公式カタログを読み込んでいます…",
-        ),
-        "catalog.count" => (
-            "{count} 个可选发行版 · 来源为 WSL 官方目录",
-            "{count} distributions available · from the official WSL catalog",
-            "{count} 個のディストリビューション · WSL 公式カタログ由来",
-        ),
-        "catalog.failed" => (
-            "无法加载在线目录。\n{error}",
-            "Could not load the online catalog.\n{error}",
-            "オンラインカタログを読み込めません。\n{error}",
-        ),
-        "queue.cancelled" => ("任务已取消，队列已暂停。", "Task cancelled. Queue paused.", "タスクをキャンセルし、キューを一時停止しました。"),
-        "queue.job_failed" => (
-            "任务执行失败，队列已暂停。",
-            "The task failed. The queue is paused.",
-            "タスクに失敗したため、キューを一時停止しました。",
-        ),
-        "queue.cannot_start" => (
-            "无法开始这项任务，队列已暂停。详情请查看上方任务结果。",
-            "This task could not start, so the queue is paused. See the result above for details.",
-            "このタスクを開始できなかったため、キューを一時停止しました。詳細は上の結果を確認してください。",
-        ),
-        "theme.save_failed" => (
-            "无法保存外观设置：{error}",
-            "Could not save appearance settings: {error}",
-            "外観設定を保存できません：{error}",
-        ),
-        "mcp.copied" => (
-            "配置已复制到剪贴板。",
-            "Configuration copied to the clipboard.",
-            "設定をクリップボードにコピーしました。",
-        ),
-        "mcp.copy_failed" => (
-            "无法复制到剪贴板：{error}",
-            "Could not copy to the clipboard: {error}",
-            "クリップボードにコピーできません：{error}",
-        ),
-        "logs.open_failed" => (
-            "无法打开日志目录：{error}",
-            "Could not open the log folder: {error}",
-            "ログフォルダーを開けません：{error}",
-        ),
-        "logs.history_copied" => (
-            "设置已保存。旧日志已复制 {copied} 个，同名跳过 {skipped} 个，失败 {failed} 个。原件仍在旧目录。",
-            "Settings saved. Copied {copied} logs, skipped {skipped} existing names, and encountered {failed} failures. Originals remain in the old folder.",
-            "設定を保存しました。{copied} 件をコピーし、同名の {skipped} 件をスキップしました。失敗は {failed} 件です。元のログは旧フォルダーに残っています。",
-        ),
-        "logs.saved" => (
-            "日志设置已保存，新日志将写入所选目录。",
-            "Log settings saved. New logs will be written to the selected folder.",
-            "ログ設定を保存しました。新しいログは選択したフォルダーに書き込まれます。",
-        ),
-        "logs.cleaned" => (
-            "清理完成。删除 {count} 个旧日志，释放 {bytes} 字节。",
-            "Cleanup finished. Removed {count} old logs, freeing {bytes} bytes.",
-            "クリーンアップ完了。古いログを {count} 件削除し、{bytes} バイトを解放しました。",
-        ),
-        "proxy.checking" => (
-            "正在检查连接…",
-            "Checking the connection…",
-            "接続を確認しています…",
-        ),
-        "proxy.reading" => (
-            "正在读取或保存设置…",
-            "Reading or saving settings…",
-            "設定を読み取りまたは保存しています…",
-        ),
-        "probe.reading" => (
-            "正在读取「{target}」的系统信息…",
-            "Reading system information for “{target}”…",
-            "「{target}」のシステム情報を読み取っています…",
-        ),
-        "probe.starting" => (
-            "正在启动「{target}」并读取系统信息…",
-            "Starting “{target}” to read its system information…",
-            "「{target}」を起動してシステム情報を読み取っています…",
-        ),
-        "probe.recognized" => (
-            "已识别「{target}」：{name}",
-            "Identified “{target}”: {name}",
-            "「{target}」を識別しました：{name}",
-        ),
-        "probe.failed" => (
-            "无法读取系统信息：{error}",
-            "Could not read system information: {error}",
-            "システム情報を読み取れません：{error}",
-        ),
-        // ---- task journal ----
-        "task.preparing" => ("正在准备任务", "Preparing the task", "タスクを準備しています"),
-        "task.scratch_kept" => (
-            "临时归档可能仍由 WSL 使用，已保留。",
-            "A temporary archive may still be in use by WSL and was kept.",
-            "一時アーカイブは WSL がまだ使用している可能性があるため保持しました。",
-        ),
-        "task.scratch_recovered" => (
-            "已回收本任务创建的临时归档。",
-            "Temporary archive created by this task was reclaimed.",
-            "このタスクが作成した一時アーカイブを回収しました。",
-        ),
-        "task.lock_failed" => (
-            "无法取得任务锁，请确认其他 WSL Desktop 窗口没有正在执行的任务。{error}",
-            "Could not acquire the task lock. Check that no other WSL Desktop window is running a task. {error}",
-            "タスクロックを取得できません。他の WSL Desktop ウィンドウがタスクを実行していないか確認してください。{error}",
-        ),
-        "task.already_recorded" => (
-            "这项任务已有执行记录，请在任务中心核对结果。",
-            "This task already has an execution record. Check the result in the task center.",
-            "このタスクには実行記録があります。タスクセンターで結果を確認してください。",
-        ),
-        "task.journal_unavailable" => (
-            "任务记录不可用：{error}",
-            "Task records are unavailable: {error}",
-            "タスク記録を利用できません：{error}",
-        ),
-        "task.record_missing" => (
-            "找不到这条待核对记录，请刷新任务中心。",
-            "This pending record was not found. Refresh the task center.",
-            "この確認待ちの記録が見つかりません。タスクセンターを更新してください。",
-        ),
-        "task.old_record" => (
-            "旧记录没有可自动核对的实例或路径信息。",
-            "This older record has no instance or path information to verify automatically.",
-            "この古い記録には自動確認できるインスタンスやパスの情報がありません。",
-        ),
-        "task.registered" => (
-            "「{name}」已注册（{version}）。",
-            "“{name}” is registered ({version}).",
-            "「{name}」は登録済みです（{version}）。",
-        ),
-        "task.version_unknown" => ("版本未知", "version unknown", "バージョン不明"),
-        "task.not_registered" => (
-            "当前找不到已注册的「{name}」。",
-            "The registered “{name}” could not be found.",
-            "登録済みの「{name}」が見つかりません。",
-        ),
-        "task.registration_unavailable" => (
-            "暂时无法读取 WSL 注册状态：{error}",
-            "WSL registration state is temporarily unavailable: {error}",
-            "WSL の登録状態を一時的に読み取れません：{error}",
-        ),
-        "task.registered_dir" => (
-            "当前注册目录：{path}",
-            "Current registration directory: {path}",
-            "現在の登録ディレクトリ：{path}",
-        ),
-        "task.target_file" => (
-            "目标 {path}：文件存在，{size} 字节。",
-            "Target {path}: file exists, {size} bytes.",
-            "対象 {path}：ファイルが存在します（{size} バイト）。",
-        ),
-        "task.target_dir" => (
-            "目标 {path}：目录存在。",
-            "Target {path}: directory exists.",
-            "対象 {path}：ディレクトリが存在します。",
-        ),
-        "task.target_other" => (
-            "目标 {path}：路径存在，但类型不适合直接重试。",
-            "Target {path}: path exists but its type is unsuitable for a direct retry.",
-            "対象 {path}：パスは存在しますが、直接再試行するには種類が適切ではありません。",
-        ),
-        "task.target_missing" => (
-            "目标 {path}：路径不存在。",
-            "Target {path}: path does not exist.",
-            "対象 {path}：パスが存在しません。",
-        ),
-        "task.target_unreadable" => (
-            "无法读取目标 {path}：{error}",
-            "Could not read target {path}: {error}",
-            "対象 {path} を読み取れません：{error}",
-        ),
-        "task.scratch_in_use" => (
-            "临时归档可能仍由 WSL 使用，已保留：{path}",
-            "A temporary archive may still be in use by WSL and was kept: {path}",
-            "一時アーカイブは WSL がまだ使用している可能性があるため保持しました：{path}",
-        ),
-        "task.advice_directory" => (
-            "若新实例已注册，请先核对注册目录，再从「我的发行版」检查能否启动。若只有目标目录，请先检查内容，重试时选一个新目录。",
-            "If the new instance is registered, verify its directory first, then check that it starts from “My distributions”. If only the target directory exists, inspect its contents and choose a new directory when retrying.",
-            "新しいインスタンスが登録済みなら、まず登録ディレクトリを確認し、「マイディストリビューション」から起動できるか確かめてください。対象ディレクトリだけが存在する場合は内容を確認し、再試行時に新しいディレクトリを選んでください。",
-        ),
-        "task.advice_backup" => (
-            "若备份文件已存在，请先核对文件完整性，再决定是否用新文件名重试。",
-            "If the backup file already exists, verify its integrity before deciding whether to retry with a new name.",
-            "バックアップファイルが既に存在する場合は、整合性を確認してから新しい名前で再試行するか決めてください。",
-        ),
-        "task.advice_disk" => (
-            "请到「资源与备份」检查当前磁盘容量，再决定是否重试。",
-            "Check current disk capacity in “Resources and backups” before deciding whether to retry.",
-            "「リソースとバックアップ」で現在のディスク容量を確認してから、再試行するか決めてください。",
-        ),
-        // ---- task kinds (journal titles) ----
-        "kind.move" => ("移动发行版", "Move distribution", "ディストリビューションを移動"),
-        "kind.resize" => ("扩容虚拟磁盘", "Resize virtual disk", "仮想ディスクを拡張"),
-        "kind.backup" => ("备份发行版", "Back up distribution", "ディストリビューションをバックアップ"),
-        "kind.restore" => ("还原发行版", "Restore distribution", "ディストリビューションを復元"),
-        "kind.hermes_env" => ("创建 Hermes 环境", "Create Hermes environment", "Hermes 環境を作成"),
-        "kind.clone" => ("克隆发行版", "Clone distribution", "ディストリビューションを複製"),
-        "kind.migrate" => ("搬迁 WSL 1", "Migrate WSL 1", "WSL 1 を移行"),
-        "kind.install" => ("在线安装", "Online install", "オンラインインストール"),
-        "kind.hermes_install" => ("安装 Hermes", "Install Hermes", "Hermes をインストール"),
-        "kind.compact" => ("回收磁盘空间（离线压缩）", "Reclaim disk space (offline compact)", "ディスク領域を解放（オフライン圧縮）"),
-        "kind.compact_sparse" => ("回收磁盘空间（稀疏模式）", "Reclaim disk space (sparse)", "ディスク領域を解放（スパース）"),
-        "task.default_location" => ("WSL 默认位置", "WSL default location", "WSL 既定の場所"),
-        // ---- log summary ----
-        "logs.summary_first" => (
-            "级别 {level} · 单文件上限 {size} MiB · 首次自动清理将在启动或后台检查时执行。",
-            "Level {level} · {size} MiB per file · the first automatic cleanup runs at startup or during a background check.",
-            "レベル {level} · 1 ファイルあたり {size} MiB · 最初の自動クリーンアップは起動時またはバックグラウンド確認時に実行されます。",
-        ),
-        "logs.summary_detail" => (
-            "级别 {level} · 单文件上限 {size} MiB · 上次清理 {last} · 下次计划 {next}",
-            "Level {level} · {size} MiB per file · last cleanup {last} · next {next}",
-            "レベル {level} · 1 ファイルあたり {size} MiB · 前回のクリーンアップ {last} · 次回 {next}",
-        ),
-        "logs.unknown_time" => ("未知", "unknown", "不明"),
-        "logs.empty" => ("日志目录中暂无运行日志。", "No application logs were found.", "実行ログが見つかりません。"),
-        "logs.error" => (
-            "日志管理失败：{error}",
-            "Log management failed: {error}",
-            "ログ管理に失敗しました：{error}",
-        ),
-        _ => return None,
-    })
+    let idx = ENTRIES.binary_search_by_key(&id, |&(key, _, _, _)| key).ok()?;
+    let (_, zh, en, ja) = ENTRIES[idx];
+    Some((zh, en, ja))
 }
 
 #[cfg(test)]
@@ -1026,22 +1135,23 @@ mod tests {
 
     #[test]
     fn localized_results_preserve_paths_and_warnings() {
-        let message = Feedback::raw("「Test」已作为 WSL 2 新发行版注册，并已通过启动校验。\n更新临时归档记录失败：IO");
-        assert!(message.0[1].contains("Registered") && message.0[1].ends_with("IO"));
-        assert!(message.0[2].contains("一時アーカイブ"));
+        let message = Notice::raw("「Test」已作为 WSL 2 新发行版注册，并已通过启动校验。\n更新临时归档记录失败：IO");
+        assert!(message.render(1).contains("Registered") && message.render(1).ends_with("IO"));
+        assert!(message.render(2).contains("一時アーカイブ"));
         assert!(render_notice(1, "已用 C:/Code.exe 向 VS Code 发出连接请求，WSL 扩展已安装。").starts_with("C:/Code.exe · Connection"));
     }
 
     #[test]
-    fn feedback_retains_all_languages() {
-        let saved = Feedback::key("proxy.saved", &[]);
-        assert!(saved.0[1].contains("saved"));
-        assert!(saved.0[2].contains("保存"));
-        let disk = Feedback::raw("注册目录：C:\\Test\n发行版已停止，启动后可读取 Linux 磁盘用量。");
-        assert!(disk.0[1].contains("Start the distribution"));
-        assert!(disk.0[2].contains("起動"));
-        let ssh = Feedback::raw("SSH 服务 ssh.service：inactive；SSH 套接字正在监听\n监听信息暂不可用：details");
-        assert!(ssh.0[1].contains("Listener details unavailable: details"));
+    fn notice_renders_all_languages_and_entries_are_sorted() {
+        assert!(ENTRIES.windows(2).all(|w| w[0].0 < w[1].0), "ENTRIES must stay sorted for binary_search");
+        let saved = Notice::key("proxy.saved", &[]);
+        assert!(saved.render(1).contains("saved"));
+        assert!(saved.render(2).contains("保存"));
+        let disk = Notice::raw("注册目录：C:\\Test\n发行版已停止，启动后可读取 Linux 磁盘用量。");
+        assert!(disk.render(1).contains("Start the distribution"));
+        assert!(disk.render(2).contains("起動"));
+        let ssh = Notice::raw("SSH 服务 ssh.service：inactive；SSH 套接字正在监听\n监听信息暂不可用：details");
+        assert!(ssh.render(1).contains("Listener details unavailable: details"));
     }
 
     #[test]
@@ -1067,7 +1177,7 @@ mod tests {
         assert!(english.starts_with("Showing registered distributions."));
         assert!(english.ends_with("WSL command failed (-1)\n拒绝访问。\nWsl/E_ACCESSDENIED"));
         assert_eq!(render_notice(0, input), input);
-        assert_eq!(render_notice(2, "正在解压备份"), "バックアップを展開しています");
+        assert_eq!(render_notice(2, "正在复制 VHDX 磁盘"), "VHDX ディスクをコピーしています");
         assert_eq!(render_notice(1, "D:\\备份\\ubuntu.tar"), "D:\\备份\\ubuntu.tar");
     }
 

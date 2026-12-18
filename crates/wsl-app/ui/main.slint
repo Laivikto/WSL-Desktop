@@ -7,10 +7,10 @@ import { NetworkPage } from "pages/network.slint";
 import { SettingsPage } from "pages/settings.slint";
 import { TasksPage } from "pages/tasks.slint";
 import {
-    CatalogRow, DistroRow, Localized, SystemRow, TaskKind, TaskRow, Theme,
+    AppState, CatalogRow, DistroRow, TaskKind, TaskRow, Theme,
 } from "types.slint";
 
-export { CatalogRow, DistroRow, Localized, SystemRow, TaskKind, TaskRow, Theme }
+export { AppState, CatalogRow, DistroRow, TaskKind, TaskRow, Theme }
 
 export component Dashboard inherits Window {
     in property <string> app-version;
@@ -23,44 +23,30 @@ export component Dashboard inherits Window {
 
     in property <[DistroRow]> distros;
     in property <[CatalogRow]> catalog;
-    in property <[SystemRow]> distro-systems;
     in property <[TaskRow]> task-records;
     in property <[string]> queued-tasks;
-    in property <Localized> queue-notice-text;
-    property <string> queue-notice: root.localize(root.queue-notice-text);
-    in property <bool> queue-paused;
-    in property <bool> queue-running;
-    in property <bool> hermes-busy;
-    in property <Localized> hermes-message-text;
-    property <string> hermes-message: root.localize(root.hermes-message-text);
+    in property <string> hermes-message;
     property <bool> confirm-hermes-install;
     property <string> pending-compact-mode;
-    in property <Localized> task-check-result-text;
-    property <string> task-check-result: root.localize(root.task-check-result-text);
+    in property <string> task-check-result;
     in property <bool> task-check-running;
-    property <bool> can-queue: !root.busy || root.management-active;
     in property <string> task-history-error;
     in property <bool> catalog-busy;
-    in property <Localized> catalog-message-text;
-    property <string> catalog-message: root.catalog-message-text.zh == "" ? @tr("加载在线目录以查看可安装的发行版。") : root.localize(root.catalog-message-text);
-    in property <bool> busy;
+    in property <string> catalog-message;
+    property <string> effective-catalog-message: root.catalog-message == "" ? @tr("加载在线目录以查看可安装的发行版。") : root.catalog-message;
     in-out property <bool> dark <=> Theme.dark;
-    in property <Localized> message-text;
-    property <string> message: root.message-text.zh == "" ? @tr("正在读取 WSL 发行版…") : root.localize(root.message-text);
-    in-out property <int> language-index;
+    in property <string> message;
+    property <string> effective-message: root.message == "" ? @tr("正在读取 WSL 发行版…") : root.message;
     in property <string> language-error;
     in property <string> temporary-data-path;
     in property <string> log-view-title;
     in property <string> log-view-text;
-    in property <Localized> log-empty-text;
+    in property <string> log-empty;
     in property <string> panel-port;
-    in property <string> unregistering;
-    in property <string> log-view-offset;
     in property <bool> log-view-busy;
     in property <bool> log-view-has-older;
     property <bool> log-view-visible;
-    in property <Localized> wsl-diagnostic-text;
-    property <string> wsl-diagnostic: root.localize(root.wsl-diagnostic-text);
+    in property <string> wsl-diagnostic;
     in property <bool> wsl-diagnostic-busy;
     in property <int> distro-count;
     in property <int> running-count;
@@ -74,12 +60,10 @@ export component Dashboard inherits Window {
     in-out property <string> log-level: "info";
     // MCP client configuration block generated from the running executable.
     in property <string> mcp-config;
-    in property <Localized> mcp-notice-text;
-    property <string> mcp-notice: root.localize(root.mcp-notice-text);
+    in property <string> mcp-notice;
     in-out property <string> mcp-distro;
     in property <string> log-summary;
-    in property <Localized> log-notice-text;
-    property <string> log-notice: root.localize(root.log-notice-text);
+    in property <string> log-notice;
     in property <bool> log-busy;
     in-out property <int> proxy-mode: 1;
     in-out property <string> proxy-address;
@@ -87,8 +71,7 @@ export component Dashboard inherits Window {
     in-out property <string> proxy-password;
     in-out property <string> proxy-bypass;
     in-out property <string> proxy-test-url: "https://www.microsoft.com/";
-    in property <Localized> proxy-notice-text;
-    property <string> proxy-notice: root.localize(root.proxy-notice-text);
+    in property <string> proxy-notice;
     in property <bool> proxy-busy;
     property <bool> pending-log-cleanup;
     in-out property <string> query;
@@ -103,18 +86,7 @@ export component Dashboard inherits Window {
     in-out property <string> preferred-editor-label;
     property <bool> pending-shutdown;
     property <bool> pending-restart;
-    in property <Localized> management-message-text;
-    property <string> management-message: root.localize(root.management-message-text);
-    pure function localize(value: Localized) -> string {
-        return root.language-index == 1 ? value.en : root.language-index == 2 ? value.ja : value.zh;
-    }
-    in-out property <bool> refresh-pending;
-    in-out property <bool> light-busy;
-    in-out property <Localized> light-notice-text;
-    property <string> light-notice: root.localize(root.light-notice-text);
-    in-out property <string> active-source;
-    in-out property <string> active-target;
-    in-out property <TaskKind> active-kind: TaskKind.none;
+    in-out property <string> light-notice;
     in-out property <string> cpu-value;
     in-out property <string> mem-value;
     in-out property <string> swap-value;
@@ -124,26 +96,15 @@ export component Dashboard inherits Window {
     in-out property <int> wsl2-firewall-index: 0;
     in-out property <int> wsl2-reclaim-index: 0;
     in-out property <int> wsl2-sparse-index: 0;
-    in-out property <Localized> home-notice-text;
-    out property <string> home-notice: root.localize(root.home-notice-text);
+    in-out property <string> home-notice;
     in-out property <bool> home-error;
     in-out property <bool> home-loading;
     pure callback size-preview(string) -> string;
     property <string> mem-preview: root.size-preview(root.mem-value);
     property <string> swap-preview: root.size-preview(root.swap-value);
-    pure callback same-name(string, string) -> bool;
-    public pure function available(name: string) -> bool {
-        return !(root.hermes-busy && root.same-name(name, "Hermes-Agent"))
-            && (!root.busy || (root.management-active && root.active-kind != TaskKind.resize && !root.light-busy
-                && (name == "" || (!root.same-name(name, root.active-source) && !root.same-name(name, root.active-target)))));
-    }
-    in property <bool> path-dialog-open;
     in-out property <string> archive-path;
     in-out property <string> move-path;
     in-out property <string> restore-path;
-    in property <bool> management-active;
-    in property <bool> management-can-cancel;
-    in property <float> management-progress: -1;
     in-out property <string> management-name;
     in property <[string]> management-names;
     in-out property <int> management-index: -1;
@@ -154,8 +115,7 @@ export component Dashboard inherits Window {
     in-out property <string> default-user-input: "";
     in-out property <string> unregister-confirm: "";
     in-out property <bool> confirmation-mismatch;
-    in-out property <Localized> advanced-notice-text;
-    property <string> advanced-notice: root.localize(root.advanced-notice-text);
+    in-out property <string> advanced-notice;
     in-out property <bool> unregister-armed;
 
     callback refresh();
@@ -192,8 +152,6 @@ export component Dashboard inherits Window {
     callback inspect-task(string);
     callback remove-queued(int);
     callback resume-queue();
-    callback queue-dispatched(string, bool, bool, bool);
-    callback queue-wakeup();
     callback hermes-action(int);
     callback return-to-instances();
     callback make-default(string);
@@ -206,7 +164,7 @@ export component Dashboard inherits Window {
     HorizontalLayout {
         // ---------- sidebar ----------
         Rectangle {
-            width: root.language-index == 0 ? 174px : 212px;
+            width: AppState.language-index == 0 ? 174px : 212px;
             background: Theme.sidebar;
             VerticalLayout {
                 padding: 12px;
@@ -268,13 +226,6 @@ export component Dashboard inherits Window {
             clip: true;
             background: Theme.canvas;
 
-            for page-index in 6 : Rectangle {
-                visible: root.page == page-index;
-                width: parent.width;
-                height: parent.height;
-                background: Theme.canvas;
-            }
-
             VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
@@ -296,7 +247,7 @@ export component Dashboard inherits Window {
                                 : root.page == 3 ? @tr("配置 WSL 2 资源，管理发行版磁盘、备份和连接")
                                 : root.page == 4 ? @tr("查看操作进度、最近结果和退出后待核对的任务")
                                 : root.page == 5 ? @tr("测试 Windows 网络，管理 WSL 2 自动代理")
-                                : root.failed || root.busy ? ""
+                                : root.failed || AppState.busy ? ""
                                 : root.distro-count == 0 ? @tr("未找到发行版。可从发行版目录安装。")
                                 : root.distros.length == 0 ? @tr("没有符合搜索条件的发行版。")
                                 : root.unknown-count > 0 ? @tr("{} 个发行版  ·  {} 个状态未知", root.distro-count, root.unknown-count)
@@ -315,7 +266,7 @@ export component Dashboard inherits Window {
                         edited(value) => { root.query-changed(value); }
                     }
                     if root.page == 0 : Button {
-                        text: @tr("↻  刷新"); height: 36px; enabled: !root.light-busy;
+                        text: @tr("↻  刷新"); height: 36px; enabled: !AppState.light-busy;
                         clicked => { root.refresh(); }
                     }
                     if root.page == 4 : Button { text: @tr("刷新记录"); height: 36px; clicked => { root.refresh-tasks(); } }
@@ -326,10 +277,9 @@ export component Dashboard inherits Window {
                     distro-count: root.distro-count;
                     failed: root.failed;
                     home-loading: root.home-loading;
-                    message: root.message;
-                    home-notice: root.home-notice;
+                    message: root.effective-message;
+                    home-notice <=> root.home-notice;
                     home-error <=> root.home-error;
-                    home-notice-text <=> root.home-notice-text;
                     pending-stop <=> root.pending-stop;
                     pending-restart <=> root.pending-restart;
                     file-panel-distro <=> root.file-panel-distro;
@@ -338,12 +288,10 @@ export component Dashboard inherits Window {
                     default-user-input <=> root.default-user-input;
                     unregister-confirm <=> root.unregister-confirm;
                     confirmation-mismatch <=> root.confirmation-mismatch;
-                    advanced-notice-text <=> root.advanced-notice-text;
-                    advanced-notice: root.advanced-notice;
+                    advanced-notice <=> root.advanced-notice;
                     unregister-armed <=> root.unregister-armed;
                     editor-label: root.preferred-editor-label;
 
-                    is-available(name) => { root.available(name) }
                     start(name) => { root.start(name); }
                     stop(name) => { root.stop(name); }
                     restart(name) => { root.restart(name); }
@@ -359,13 +307,8 @@ export component Dashboard inherits Window {
 
                 if root.page == 1 : CatalogPage {
                     catalog: root.catalog;
-                    queue-notice: root.queue-notice;
-                    catalog-message: root.catalog-message;
+                    catalog-message: root.effective-catalog-message;
                     catalog-busy: root.catalog-busy;
-                    busy: root.busy;
-                    queue-paused: root.queue-paused;
-                    can-queue: root.can-queue;
-                    path-dialog-open: root.path-dialog-open;
                     pending-install <=> root.pending-install;
                     install-location <=> root.install-location;
 
@@ -378,7 +321,6 @@ export component Dashboard inherits Window {
                     temporary-data-path: root.temporary-data-path;
                     wsl-diagnostic: root.wsl-diagnostic;
                     wsl-diagnostic-busy: root.wsl-diagnostic-busy;
-                    language-index: root.language-index;
                     language-error: root.language-error;
                     theme-mode: root.theme-mode;
                     mcp-config: root.mcp-config;
@@ -388,7 +330,7 @@ export component Dashboard inherits Window {
                     log-summary: root.log-summary;
                     log-view-title: root.log-view-title;
                     log-view-text: root.log-view-text;
-                    log-empty-text: root.log-empty-text;
+                    log-empty: root.log-empty;
                     log-view-busy: root.log-view-busy;
                     log-view-has-older: root.log-view-has-older;
                     log-view-visible <=> root.log-view-visible;
@@ -401,16 +343,11 @@ export component Dashboard inherits Window {
                     pending-log-cleanup <=> root.pending-log-cleanup;
                     log-busy: root.log-busy;
                     log-notice: root.log-notice;
-                    path-dialog-open: root.path-dialog-open;
-                    busy: root.busy;
-                    light-busy: root.light-busy;
-                    hermes-busy: root.hermes-busy;
                     queued-count: root.queued-tasks.length;
                     pending-shutdown <=> root.pending-shutdown;
                     failed: root.failed;
-                    message: root.message;
+                    message: root.effective-message;
 
-                    localize-value(val) => { root.localize(val) }
                     check-wsl-environment => { root.check-wsl-environment(); }
                     set-language(idx) => { root.set-language(idx); }
                     set-theme(mode) => { root.set-theme(mode); }
@@ -425,17 +362,7 @@ export component Dashboard inherits Window {
                 }
 
                 if root.page == 3 : ManagementPage {
-                    queue-notice: root.queue-notice;
                     light-notice: root.light-notice;
-                    management-message: root.management-message;
-                    management-can-cancel: root.management-can-cancel;
-                    management-progress: root.management-progress;
-                    management-active: root.management-active;
-                    light-busy: root.light-busy;
-                    path-dialog-open: root.path-dialog-open;
-                    can-queue: root.can-queue;
-                    queue-paused: root.queue-paused;
-                    hermes-busy: root.hermes-busy;
                     proxy-mode: root.proxy-mode;
                     panel-port: root.panel-port;
                     hermes-message: root.hermes-message;
@@ -464,7 +391,6 @@ export component Dashboard inherits Window {
                     backup-level <=> root.backup-level;
                     restore-path <=> root.restore-path;
 
-                    is-available(name) => { root.available(name) }
                     manage(kind, name, a, b, c) => { root.manage(kind, name, a, b, c); }
                     cancel-management => { root.cancel-management(); }
                     read-wsl2-advanced => { root.read-wsl2-advanced(); }
@@ -478,15 +404,8 @@ export component Dashboard inherits Window {
                 }
 
                 if root.page == 4 : TasksPage {
-                    queue-notice: root.queue-notice;
                     task-check-result: root.task-check-result;
                     task-check-running: root.task-check-running;
-                    queue-paused: root.queue-paused;
-                    busy: root.busy;
-                    management-active: root.management-active;
-                    management-message: root.management-message;
-                    management-can-cancel: root.management-can-cancel;
-                    management-progress: root.management-progress;
                     task-history-error: root.task-history-error;
                     queued-tasks: root.queued-tasks;
                     task-records: root.task-records;

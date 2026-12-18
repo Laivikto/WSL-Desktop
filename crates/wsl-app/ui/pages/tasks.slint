@@ -1,18 +1,11 @@
 import { Button, ProgressIndicator, ScrollView } from "std-widgets.slint";
-import { TaskRow, Theme } from "../types.slint";
+import { AppState, TaskRow, Theme } from "../types.slint";
 
 export component TasksPage inherits VerticalLayout {
     spacing: 10px;
 
-    in property <string> queue-notice;
     in property <string> task-check-result;
     in property <bool> task-check-running;
-    in property <bool> queue-paused;
-    in property <bool> busy;
-    in property <bool> management-active;
-    in property <string> management-message;
-    in property <bool> management-can-cancel;
-    in property <float> management-progress;
     in property <string> task-history-error;
     in property <[string]> queued-tasks;
     in property <[TaskRow]> task-records;
@@ -22,19 +15,19 @@ export component TasksPage inherits VerticalLayout {
     callback remove-queued(int);
     callback inspect-task(string);
 
-    if root.queue-notice != "" : Text { text: root.queue-notice; color: Theme.accent; wrap: word-wrap; }
+    if AppState.queue-notice != "" : Text { text: AppState.queue-notice; color: Theme.accent; wrap: word-wrap; }
     if root.task-check-result != "" : Text { text: root.task-check-result; color: Theme.ink; wrap: word-wrap; font-size: 12px; }
-    if root.queue-paused : HorizontalLayout {
+    if AppState.queue-paused : HorizontalLayout {
         spacing: 10px;
         Text { text: @tr("队列已暂停。请核对下方等待项，再继续执行。"); color: Theme.warn; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-        Button { text: @tr("继续队列"); primary: true; enabled: !root.busy; clicked => { root.resume-queue(); } }
+        Button { text: @tr("继续队列"); primary: true; enabled: !AppState.busy; clicked => { root.resume-queue(); } }
     }
-    if root.management-active && root.management-message != "" : HorizontalLayout {
+    if AppState.management-active && AppState.management-message != "" : HorizontalLayout {
         spacing: 8px;
-        Text { text: root.management-message; color: Theme.accent; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
-        if root.management-can-cancel : Button { text: @tr("取消任务"); clicked => { root.cancel-management(); } }
+        Text { text: AppState.management-message; color: Theme.accent; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        if AppState.management-can-cancel : Button { text: @tr("取消任务"); clicked => { root.cancel-management(); } }
     }
-    if root.management-progress >= 0 : ProgressIndicator { progress: root.management-progress; }
+    if AppState.management-progress >= 0 : ProgressIndicator { progress: AppState.management-progress; }
     if root.task-history-error != "" : Text { text: root.task-history-error; color: Theme.danger; wrap: word-wrap; }
     if root.task-records.length == 0 && root.queued-tasks.length == 0 && root.task-history-error == "" : Text { text: @tr("还没有任务记录。"); color: Theme.muted; }
     ScrollView {

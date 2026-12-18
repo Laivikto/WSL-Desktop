@@ -78,6 +78,36 @@ fn recovers_legacy_clone_file_without_removing_its_parent() {
     assert!(parent.path().is_dir());
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn copy_file_2_overwrite_preserves_scratch_identity_for_recovery() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFile2, COPYFILE2_EXTENDED_PARAMETERS, COPY_FILE_ENABLE_SPARSE_COPY,
+    };
+
+    let parent = tempfile::tempdir().unwrap();
+    let src = parent.path().join("src.vhdx");
+    fs::write(&src, b"vhdxfile-payload").unwrap();
+    let staging = tempfile::Builder::new()
+        .prefix("wsl-clone-")
+        .suffix(".vhdx.part")
+        .tempfile_in(parent.path())
+        .unwrap()
+        .into_temp_path();
+    let record = capture(&staging).unwrap();
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: COPY_FILE_ENABLE_SPARSE_COPY,
+        ..Default::default()
+    };
+    let hr = unsafe { CopyFile2(wide(&src).as_ptr(), wide(&staging).as_ptr(), &params) };
+    assert!(hr >= 0, "CopyFile2 hr={hr:#x}");
+    assert!(recover(&record).unwrap(), "CopyFile2 must preserve file identity for scratch recovery");
+    assert!(!staging.exists());
+}
+
 #[cfg(windows)]
 mod windows {
     use std::{fs::{File, OpenOptions}, io, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}, path::Path};

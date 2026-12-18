@@ -5,5 +5,13 @@ default-members = ["crates/wsl-app"]
 
 [profile.release]
 opt-level = "s"
-lto = "thin"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3

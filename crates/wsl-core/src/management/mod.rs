@@ -17,7 +17,6 @@ pub use wslconfig::{format_wsl2_advanced, read_wsl2_config, resource_mib, Wsl2Co
 pub enum Management<'a> {
     Resources { cpu: &'a str, memory: &'a str, swap: &'a str },
     ReadResources,
-    ReadWsl2Advanced,
     Wsl2Advanced {
         networking_mode: &'a str,
         dns_tunneling: &'a str,
@@ -35,15 +34,13 @@ pub enum Management<'a> {
     Clone { source: &'a str, name: &'a str, destination: &'a str },
     MigrateWsl1 { source: &'a str, name: &'a str, destination: &'a str },
     Ssh { distro: &'a str, mode: &'a str },
-    VsCode { distro: &'a str },
-    VsCodeAt { distro: &'a str, executable: &'a str },
+    Editor { distro: &'a str, executable: &'a str },
     Hermes { distro: &'a str },
 }
 
 pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<String, String> {
     match operation {
         Management::ReadResources => wslconfig::read_resources(),
-        Management::ReadWsl2Advanced => wslconfig::read_advanced(),
         Management::Wsl2Advanced {
             networking_mode,
             dns_tunneling,
@@ -76,9 +73,9 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             lifecycle::migrate_wsl1(source, name, destination, task)
         }
         Management::Ssh { distro, mode } => ssh::manage_ssh(distro, mode),
-        Management::VsCode { distro } => editor::open_in_editor(distro, None),
-        Management::VsCodeAt { distro, executable } => {
-            editor::open_in_editor(distro, Some(executable.trim()))
+        Management::Editor { distro, executable } => {
+            let trimmed = executable.trim();
+            editor::open_in_editor(distro, (!trimmed.is_empty()).then_some(trimmed))
         }
         Management::Hermes { distro } => {
             if !distro.eq_ignore_ascii_case(crate::hermes::DISTRO) {
@@ -95,6 +92,24 @@ pub(super) fn instance(name: &str) -> Result<Distribution, String> {
         .into_iter()
         .find(|row| row.name.eq_ignore_ascii_case(name.trim()))
         .ok_or_else(|| format!("找不到发行版「{}」。", name.trim()))
+}
+
+pub(super) fn registered_instance(name: &str) -> Result<Distribution, String> {
+    let trimmed = name.trim();
+    #[cfg(windows)]
+    if let Ok(rows) = super::registered_from_registry() {
+        if let Some(row) = rows.into_iter().find(|row| row.name.eq_ignore_ascii_case(trimmed)) {
+            return Ok(row);
+        }
+    }
+    instance(trimmed)
+}
+
+pub(super) fn base_path_of(row: &Distribution) -> Result<PathBuf, String> {
+    match row.base_path.as_deref() {
+        Some(path) if !path.trim().is_empty() => Ok(PathBuf::from(path)),
+        _ => storage(&row.name),
+    }
 }
 
 #[cfg(windows)]
@@ -117,7 +132,7 @@ pub(super) fn io_error(error: impl std::fmt::Display) -> String {
 }
 
 /// Render a byte count with a unit that keeps the number readable.
-pub(super) fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;

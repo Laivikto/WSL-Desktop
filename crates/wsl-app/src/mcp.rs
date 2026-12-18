@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
 use std::{fs::OpenOptions, io::{self, BufRead, Read, Write}, path::Path};
 use wsl_core::{
-    act, disk_snapshot, disk_snapshot_for, distributions, environment_report, read_wsl2_config,
-    Action, DiskSnapshot, Wsl2Config,
+    act, disk_snapshot, disk_snapshot_for, distributions, environment_report, is_distro_running,
+    lock_file_with_backoff, read_wsl2_config, valid_instance_name, Action, DiskSnapshot,
+    Wsl2Config,
 };
 
 const VERSION: &str = "2025-11-25";
@@ -13,7 +14,7 @@ pub fn serve() -> io::Result<()> {
         [] => None,
         [flag, name] if flag == "--allow-lifecycle" && !name.trim().is_empty() => {
             let name = name.trim();
-            if !valid_lifecycle_name(name) {
+            if !valid_instance_name(name) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput,
                     "--allow-lifecycle must name a distribution using letters, digits, dots, dashes or underscores"));
             }
@@ -103,12 +104,6 @@ fn audit_target_for_request(request: &Value, tool: &str, allowed: Option<&str>) 
     }
 }
 
-/// A distribution name that is safe to pass to `wsl.exe` as an argument.
-fn valid_lifecycle_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('-')
-        && !name.contains(['\\', '/', '\0', '\r', '\n']) && !matches!(name, "." | "..")
-}
-
 fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
     // Reserve the bounded file-lock retries for contention with other processes.
     static AUDIT_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -123,7 +118,7 @@ fn audit(folder: &Path, context: &Value, event: &str) -> io::Result<()> {
     let _writer = AUDIT_WRITE.lock().unwrap_or_else(|error| error.into_inner());
     let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(folder.join(".wsl-desktop-mcp-audit.lock"))?;
-    crate::logging::lock_writer(&guard)?;
+    lock_file_with_backoff(&guard)?;
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
     file.sync_data()
@@ -226,7 +221,7 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
                         act(&row.name, if expected { Action::Start } else { Action::Stop })?;
                         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                         let verified = loop {
-                            if distributions()?.iter().any(|d| d.name.eq_ignore_ascii_case(&row.name) && d.running == Some(expected)) { break true; }
+                            if is_distro_running(&row.name)? == expected { break true; }
                             if std::time::Instant::now() >= deadline { break false; }
                             std::thread::sleep(std::time::Duration::from_millis(500));
                         };
@@ -282,7 +277,7 @@ fn parse_disk_info_args(args: &Value, allowed: Option<&str>) -> Result<Option<St
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => {
             let trimmed = name.trim();
-            if trimmed.is_empty() || !valid_lifecycle_name(trimmed) {
+            if trimmed.is_empty() || !valid_instance_name(trimmed) {
                 return Err("invalid distribution name");
             }
             Some(trimmed.to_owned())

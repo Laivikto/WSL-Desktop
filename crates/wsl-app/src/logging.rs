@@ -3,7 +3,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -104,7 +104,11 @@ impl Settings {
         let value = json!({"folder": stored_path, "retention": self.retention,
             "interval": self.interval, "max_bytes": self.max_bytes,
             "level": self.level.as_str().to_ascii_lowercase(), "last_cleanup": self.last_cleanup});
-        serde_json::to_writer(&mut candidate, &value).map_err(error_text)?;
+        {
+            let mut writer = BufWriter::new(&mut candidate);
+            serde_json::to_writer(&mut writer, &value).map_err(error_text)?;
+            writer.flush().map_err(error_text)?;
+        }
         candidate.as_file().sync_all().map_err(error_text)?;
         candidate.persist(data.join("logging.json")).map_err(error_text)?;
         Ok(())
@@ -244,58 +248,113 @@ pub fn cleanup(data: &Path, force: bool) -> Result<(Settings, Option<(u64, u64)>
     Ok((settings, Some(result)))
 }
 
-static DAILY_WRITE: Mutex<()> = Mutex::new(());
+#[derive(Clone)]
+struct ActiveLogCache {
+    folder: PathBuf,
+    day: String,
+    part: u16,
+    known_bytes: u64,
+    max_bytes: u64,
+    writes_since_sync: u8,
+}
 
-pub(crate) fn lock_writer(file: &File) -> std::io::Result<()> {
-    for delay in [5, 10, 20, 40, 80, 160, 320] {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(delay)),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
+struct DailyWriteState {
+    cache: Option<ActiveLogCache>,
+}
+
+static DAILY_WRITE: Mutex<DailyWriteState> = Mutex::new(DailyWriteState { cache: None });
+
+fn part_path(folder: &Path, day: &str, part: u16) -> PathBuf {
+    if part == 0 {
+        folder.join(format!("{PREFIX}{day}.log"))
+    } else {
+        folder.join(format!("{PREFIX}{day}-{part}.log"))
     }
-    file.try_lock().map_err(Into::into)
 }
 
 /// Append one line to the daily log file, rolling to a numbered suffix when
 /// the configured size cap is reached. Files stay named by UTC date so the
 /// retention sweep still recognises them.
 fn write_daily(folder: &Path, timestamp: DateTime<Utc>, max_bytes: u64, level: Level, message: &str) -> Result<(), String> {
-    fs::create_dir_all(folder).map_err(error_text)?;
-    let _writer = DAILY_WRITE.lock().unwrap_or_else(|error| error.into_inner());
-    let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(folder.join(".wsl-desktop-log-write.lock")).map_err(error_text)?;
-    lock_writer(&guard).map_err(error_text)?;
+    let mut state = DAILY_WRITE.lock().unwrap_or_else(|error| error.into_inner());
+    let day = timestamp.format("%Y-%m-%d").to_string();
+    let folder_known = state.cache.as_ref().is_some_and(|c| c.folder == folder);
+    if !folder_known {
+        fs::create_dir_all(folder).map_err(error_text)?;
+    }
+    let guard = match OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(folder.join(".wsl-desktop-log-write.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(folder).map_err(error_text)?;
+            OpenOptions::new().create(true).truncate(false).read(true).write(true)
+                .open(folder.join(".wsl-desktop-log-write.lock")).map_err(error_text)?
+        }
+        Err(error) => return Err(error_text(error)),
+    };
+    wsl_core::lock_file_with_backoff(&guard).map_err(error_text)?;
     // Multi-line errors used to break the one-record-per-line format, which
     // made the reader and the size accounting see phantom entries.
     let message = message.replace('\r', "").replace('\n', "\\n");
     let line = format!("{} [{}] {message}\n", timestamp.format("%Y-%m-%d %H:%M:%S UTC"), level.as_str());
-    let base = folder.join(format!("{PREFIX}{}.log", timestamp.format("%Y-%m-%d")));
-    let path = if fits(&base, line.len() as u64, max_bytes)? {
-        base
-    } else {
-        // Find the first numbered part that still has room, creating it if needed.
-        let mut chosen = None;
-        for index in 1..=999u16 {
-            let candidate = folder.join(format!("{PREFIX}{}-{index}.log", timestamp.format("%Y-%m-%d")));
-            if fits(&candidate, line.len() as u64, max_bytes)? { chosen = Some(candidate); break; }
+    let needed = line.len() as u64;
+
+    let mut start_part = 0u16;
+    let mut sync_len = true;
+    let mut chosen = None;
+    if let Some(cache) = state.cache.as_ref() {
+        if cache.folder == folder && cache.day == day && cache.max_bytes == max_bytes {
+            if cache.known_bytes.saturating_add(needed) <= max_bytes && cache.writes_since_sync < 32 {
+                chosen = Some((cache.part, part_path(folder, &day, cache.part), cache.known_bytes, cache.writes_since_sync + 1));
+                sync_len = false;
+            } else {
+                start_part = cache.part;
+            }
         }
-        chosen.ok_or("当日日志分卷已满，请提高单文件上限或清理旧日志。")?
+    }
+
+    let (part, path, base_bytes, writes_since_sync) = if let Some(hit) = chosen {
+        hit
+    } else {
+        let mut found = None;
+        for index in start_part..=999u16 {
+            let candidate = part_path(folder, &day, index);
+            match fs::metadata(&candidate) {
+                Ok(meta) if meta.len().saturating_add(needed) <= max_bytes => {
+                    found = Some((index, candidate, meta.len(), 0));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    found = Some((index, candidate, 0, 0));
+                    break;
+                }
+                Err(error) => return Err(error_text(error)),
+            }
+        }
+        found.ok_or("当日日志分卷已满，请提高单文件上限或清理旧日志。")?
     };
+
     if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err("日志路径不是常规文件。".into());
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(error_text)?;
-    file.write_all(line.as_bytes()).map_err(error_text)
-}
-
-/// Does `path` still have room for `needed` more bytes under `max_bytes`?
-fn fits(path: &Path, needed: u64, max_bytes: u64) -> Result<bool, String> {
-    match fs::metadata(path) {
-        Ok(meta) => Ok(meta.len().saturating_add(needed) <= max_bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error_text(error)),
-    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(error_text)?;
+    file.write_all(line.as_bytes()).map_err(error_text)?;
+    let known_bytes = if sync_len {
+        file.metadata().map(|m| m.len()).unwrap_or_else(|_| base_bytes.saturating_add(needed))
+    } else {
+        base_bytes.saturating_add(needed)
+    };
+    state.cache = Some(ActiveLogCache {
+        folder: folder.to_owned(),
+        day,
+        part,
+        known_bytes,
+        max_bytes,
+        writes_since_sync,
+    });
+    Ok(())
 }
 
 fn remove_expired(folder: &Path, today: NaiveDate, retention: u32) -> Result<(u64, u64), String> {
@@ -367,7 +426,8 @@ pub fn read_page(data: &Path, filename: &str, end: Option<u64>) -> Result<Option
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error_text(error)),
     };
-    let mut before: Option<(NaiveDate, u64, String)> = None;
+    let mut best: Option<(NaiveDate, u64, String)> = None;
+    let mut has_second = false;
     for entry in entries {
         let entry = entry.map_err(error_text)?;
         let name = entry.file_name();
@@ -375,28 +435,20 @@ pub fn read_page(data: &Path, filename: &str, end: Option<u64>) -> Result<Option
         let key = (date, part, name);
         if previous.is_some_and(|boundary| key >= boundary) { continue; }
         if !entry.file_type().map_err(error_text)?.is_file() { continue; }
-        if before.as_ref().is_none_or(|(date, part, name)| key > (*date, *part, name.as_str())) {
-            before = Some((date, part, name.to_owned()));
+        if best.is_some() {
+            has_second = true;
+        }
+        if best.as_ref().is_none_or(|(d, p, n)| key > (*d, *p, n.as_str())) {
+            best = Some((date, part, name.to_owned()));
         }
     }
 
     let stay_in_file = end.is_some_and(|offset| offset > 0) && previous.is_some();
     let (selected, older_file) = if stay_in_file {
-        (filename.to_owned(), before.is_some())
+        (filename.to_owned(), best.is_some())
     } else {
-        let Some((date, part, selected)) = before else { return Ok(None) };
-        let mut older_file = false;
-        for entry in fs::read_dir(&settings.folder).map_err(error_text)? {
-            let entry = entry.map_err(error_text)?;
-            let name = entry.file_name();
-            if name.to_str().and_then(log_key).is_some_and(|key| key < (date, part, selected.as_str()))
-                && entry.file_type().map_err(error_text)?.is_file()
-            {
-                older_file = true;
-                break;
-            }
-        }
-        (selected, older_file)
+        let Some((_, _, selected)) = best else { return Ok(None) };
+        (selected, has_second)
     };
     let path = settings.folder.join(&selected);
     if !fs::symlink_metadata(&path).map_err(error_text)?.is_file() {
@@ -421,7 +473,7 @@ fn settings_lock(data: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()
     let writer = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(data.join("logging.lock")).map_err(error_text)?;
-    lock_writer(&guard).map_err(error_text)?;
+    wsl_core::lock_file_with_backoff(&guard).map_err(error_text)?;
     Ok((guard, writer))
 }
 

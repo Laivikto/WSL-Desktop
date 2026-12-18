@@ -1,11 +1,14 @@
-use super::{instance, io_error};
-use crate::run_wsl;
+use super::{io_error, registered_instance};
+use crate::{run_wsl, WaitOutcome};
 use std::{
+    collections::HashMap,
     ffi::OsStr,
+    fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +26,7 @@ struct EditorSpec {
     folder: &'static str,
     exe: &'static str,
     shim: &'static str,
+    extensions_dir: &'static str,
     wsl_extension: &'static str,
 }
 
@@ -33,6 +37,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "Microsoft VS Code",
         exe: "Code.exe",
         shim: "code.cmd",
+        extensions_dir: ".vscode",
         wsl_extension: "ms-vscode-remote.remote-wsl",
     },
     EditorSpec {
@@ -41,6 +46,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "Microsoft VS Code Insiders",
         exe: "Code - Insiders.exe",
         shim: "code-insiders.cmd",
+        extensions_dir: ".vscode-insiders",
         wsl_extension: "ms-vscode-remote.remote-wsl",
     },
     EditorSpec {
@@ -49,6 +55,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "cursor",
         exe: "Cursor.exe",
         shim: "cursor.cmd",
+        extensions_dir: ".cursor",
         wsl_extension: "anysphere.remote-wsl",
     },
     EditorSpec {
@@ -57,6 +64,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "Windsurf",
         exe: "Windsurf.exe",
         shim: "windsurf.cmd",
+        extensions_dir: ".windsurf",
         wsl_extension: "ms-vscode-remote.remote-wsl",
     },
     EditorSpec {
@@ -65,6 +73,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "VSCodium",
         exe: "VSCodium.exe",
         shim: "codium.cmd",
+        extensions_dir: ".vscode-oss",
         wsl_extension: "jeanp413.open-remote-wsl",
     },
     EditorSpec {
@@ -73,6 +82,7 @@ const SUPPORTED_EDITORS: &[EditorSpec] = &[
         folder: "Antigravity",
         exe: "Antigravity.exe",
         shim: "antigravity.cmd",
+        extensions_dir: ".antigravity",
         wsl_extension: "google.antigravity-remote-wsl",
     },
 ];
@@ -124,18 +134,19 @@ pub fn detected_editors() -> Vec<EditorInfo> {
 }
 
 pub(super) fn open_in_editor(distro: &str, override_path: Option<&str>) -> Result<String, String> {
-    let row = instance(distro)?;
+    let row = registered_instance(distro)?;
     let explicit = override_path.is_some_and(|value| !value.trim().is_empty());
     let (executable, spec) = code_executable(override_path)?;
-    // Warn about the missing WSL extension before launching, because the
-    // window opens but then fails to connect with a confusing error.
-    let extension = ensure_wsl_extension(&executable, spec);
     let uri = code_home_uri(&row.name)?;
     Command::new(&executable)
         .arg("--folder-uri")
         .arg(uri)
         .spawn()
         .map_err(io_error)?;
+    let extension = match check_extensions_json(&executable, spec) {
+        Some(installed) => Ok(installed),
+        None => ensure_wsl_extension(&executable, spec),
+    };
     Ok(format_editor_launch_result(
         explicit.then_some(&executable),
         spec,
@@ -233,6 +244,99 @@ fn has_wsl_extension(listing: &str) -> bool {
     })
 }
 
+fn has_wsl_extension_json(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            if i < bytes.len() && &content[start..i] == "id" {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b':') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'"') {
+                        let val_start = j + 1;
+                        let mut k = val_start;
+                        while k < bytes.len() {
+                            if bytes[k] == b'\\' {
+                                k += 2;
+                                continue;
+                            }
+                            if bytes[k] == b'"' {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if k < bytes.len() {
+                            let val = &content[val_start..k];
+                            let id = val.split('@').next().unwrap_or(val).to_ascii_lowercase();
+                            if id.ends_with("remote-wsl") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn extensions_json_path(executable: &Path, spec: EditorSpec) -> Option<PathBuf> {
+    if let Some(folder) = executable.parent() {
+        let data_dir = folder.join("data");
+        if data_dir.is_dir() {
+            let portable = data_dir.join("extensions").join("extensions.json");
+            if portable.is_file() {
+                return Some(portable);
+            }
+        }
+    }
+    let home = std::env::var_os("USERPROFILE")?;
+    let path = PathBuf::from(home).join(spec.extensions_dir).join("extensions").join("extensions.json");
+    path.is_file().then_some(path)
+}
+
+fn check_extensions_json(executable: &Path, spec: EditorSpec) -> Option<bool> {
+    type ExtCache = HashMap<PathBuf, (SystemTime, u64, bool)>;
+    static EXT_CACHE: Mutex<Option<ExtCache>> = Mutex::new(None);
+    let path = extensions_json_path(executable, spec)?;
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    let len = meta.len();
+    if let Ok(guard) = EXT_CACHE.lock() {
+        if let Some((m, l, cached)) = guard.as_ref().and_then(|map| map.get(&path)) {
+            if *m == modified && *l == len {
+                return Some(*cached);
+            }
+        }
+    }
+    let content = fs::read_to_string(&path).ok()?;
+    let installed = has_wsl_extension_json(&content);
+    if let Ok(mut guard) = EXT_CACHE.lock() {
+        guard.get_or_insert_with(HashMap::new).insert(path, (modified, len, installed));
+    }
+    Some(installed)
+}
+
 /// Ask the editor whether a Remote-WSL extension is installed.
 fn ensure_wsl_extension(executable: &Path, spec: EditorSpec) -> Result<bool, String> {
     // GUI-subsystem binaries can pop a window or hang on CLI queries; use the
@@ -260,17 +364,13 @@ fn ensure_wsl_extension(executable: &Path, spec: EditorSpec) -> Result<bool, Str
         let _ = pipe.read_to_end(&mut bytes);
         bytes
     });
-    let start = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(io_error)? {
-            break status;
-        }
-        if start.elapsed() >= Duration::from_secs(15) {
+    let status = match child.wait_exit(Duration::from_secs(15), None).map_err(io_error)? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => {
             child.stop();
             let _ = reader.join();
             return Err(format!("{editor} 扩展查询超时。"));
         }
-        std::thread::sleep(Duration::from_millis(100));
     };
     let bytes = reader.join().unwrap_or_default();
     if !status.success() {
@@ -337,5 +437,15 @@ mod tests {
         std::fs::write(&fake, b"stub").unwrap();
         let unsupported = code_executable(fake.to_str()).unwrap_err();
         assert!(unsupported.contains("受支持的编辑器"), "{unsupported}");
+    }
+
+    #[test]
+    fn detects_remote_wsl_from_extensions_json() {
+        let vscode = r#"[{"identifier":{"id":"ms-vscode-remote.remote-wsl","uuid":"123"},"version":"0.88.5"}]"#;
+        let antigravity = r#"[{"identifier":{"id":"google.antigravity-remote-wsl"}}]"#;
+        let none = r#"[{"identifier":{"id":"ms-python.python"}}]"#;
+        assert!(has_wsl_extension_json(vscode));
+        assert!(has_wsl_extension_json(antigravity));
+        assert!(!has_wsl_extension_json(none));
     }
 }

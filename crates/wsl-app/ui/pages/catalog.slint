@@ -1,24 +1,19 @@
 import { Button, LineEdit, ScrollView } from "std-widgets.slint";
-import { CatalogRow, Theme } from "../types.slint";
+import { AppState, CatalogRow, Theme } from "../types.slint";
 
 export component CatalogPage inherits VerticalLayout {
     spacing: 12px;
 
     in property <[CatalogRow]> catalog;
-    in property <string> queue-notice;
     in property <string> catalog-message;
     in property <bool> catalog-busy;
-    in property <bool> busy;
-    in property <bool> queue-paused;
-    in property <bool> can-queue;
-    in property <bool> path-dialog-open;
     in-out property <string> pending-install;
     in-out property <string> install-location;
 
     callback pick-path(int, string);
     callback install-at(string, string);
 
-    if root.queue-notice != "" : Text { text: root.queue-notice; color: Theme.accent; wrap: word-wrap; }
+    if AppState.queue-notice != "" : Text { text: AppState.queue-notice; color: Theme.accent; wrap: word-wrap; }
     Text { text: root.catalog-message; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
     HorizontalLayout {
         spacing: 8px;
@@ -31,7 +26,7 @@ export component CatalogPage inherits VerticalLayout {
         }
         Button {
             text: @tr("选上级…");
-            enabled: root.can-queue && !root.path-dialog-open;
+            enabled: AppState.can-queue && !AppState.path-dialog-open;
             clicked => { root.pick-path(5, root.install-location); }
         }
     }
@@ -50,7 +45,7 @@ export component CatalogPage inherits VerticalLayout {
                 Rectangle { horizontal-stretch: 1; }
                 Button { text: @tr("取消"); clicked => { root.pending-install = ""; } }
                 Button {
-                    text: root.busy || root.queue-paused ? @tr("加入安装队列") : @tr("确认安装");
+                    text: AppState.busy || AppState.queue-paused ? @tr("加入安装队列") : @tr("确认安装");
                     primary: true; enabled: !root.catalog-busy;
                     clicked => {
                         root.install-at(root.pending-install, root.install-location);

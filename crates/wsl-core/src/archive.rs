@@ -1,13 +1,12 @@
+use crate::{CancelToken, WaitOutcome};
 use flate2::{write::GzEncoder, Compression};
 #[cfg(test)]
 use flate2::read::MultiGzDecoder;
-#[cfg(test)]
-use std::io::BufWriter;
 use std::{
-    fs::File,
-    io::{Read, Write},
+    fs::{File, OpenOptions},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -22,7 +21,7 @@ pub struct TaskProgress {
 }
 
 pub struct TaskReporter<'a> {
-    pub cancelled: &'a AtomicBool,
+    pub cancelled: &'a CancelToken,
     pub report: &'a dyn Fn(TaskProgress),
     pub scratch: &'a dyn Fn(&Path, bool) -> Result<(), String>,
 }
@@ -67,7 +66,7 @@ impl TaskReporter<'_> {
     }
 
     pub fn check_cancelled(&self) -> Result<(), String> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.cancelled.is_cancelled() {
             return Err("任务已取消，未提交输出文件。".into());
         }
         Ok(())
@@ -119,28 +118,92 @@ pub(super) fn matches_gzip(path: &Path) -> Result<bool, String> {
     Ok(bytes == [0x1f, 0x8b])
 }
 
-#[cfg(test)]
-fn compress(input: &Path, output: &Path, task: &TaskReporter<'_>) -> Result<(), String> {
-    let file = File::open(input).map_err(archive_error)?;
-    let total = file.metadata().map_err(archive_error)?.len();
-    let mut reader = std::io::BufReader::new(file);
-    let mut writer = GzEncoder::new(File::create(output).map_err(archive_error)?, Compression::default());
-    transfer(&mut reader, &mut writer, "正在压缩备份", Some(total), task)?;
-    writer.finish().and_then(|file| file.sync_all()).map_err(archive_error)
+struct PipelinedGzipWriter {
+    chunks: Option<mpsc::SyncSender<Vec<u8>>>,
+    pool: mpsc::Receiver<Vec<u8>>,
+    worker: Option<thread::JoinHandle<Result<(), String>>>,
+}
+
+impl PipelinedGzipWriter {
+    fn new(output: &Path, level: CompressionLevel) -> Result<Self, String> {
+        let file = File::create(output).map_err(archive_error)?;
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (ret_tx, ret_rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        for _ in 0..4 {
+            let _ = ret_tx.try_send(Vec::with_capacity(1024 * 1024));
+        }
+        let worker = thread::spawn(move || {
+            let writer = BufWriter::with_capacity(1024 * 1024, file);
+            let mut encoder = GzEncoder::new(writer, level.flate());
+            while let Ok(mut buf) = rx.recv() {
+                if let Err(error) = encoder.write_all(&buf) {
+                    return Err(archive_error(error));
+                }
+                buf.clear();
+                let _ = ret_tx.try_send(buf);
+            }
+            let writer = encoder.finish().map_err(archive_error)?;
+            let file = writer.into_inner().map_err(|e| archive_error(e.into_error()))?;
+            file.sync_all().map_err(archive_error)
+        });
+        Ok(Self {
+            chunks: Some(tx),
+            pool: ret_rx,
+            worker: Some(worker),
+        })
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        drop(self.chunks.take());
+        match self.worker.take() {
+            Some(handle) => handle.join().map_err(|_| "压缩线程异常退出。".to_owned())?,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Write for PipelinedGzipWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(tx) = &self.chunks else {
+            return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "压缩流已关闭"));
+        };
+        let mut buf = self.pool.try_recv().unwrap_or_else(|_| Vec::with_capacity(data.len()));
+        buf.clear();
+        buf.extend_from_slice(data);
+        tx.send(buf).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "压缩线程已终止"))?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for PipelinedGzipWriter {
+    fn drop(&mut self) {
+        drop(self.chunks.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 pub(super) fn export_gzip(name: &str, output: &Path, level: CompressionLevel, task: &TaskReporter<'_>) -> Result<(), String> {
-    let file = File::create(output).map_err(archive_error)?;
-    let mut encoder = GzEncoder::new(file, level.flate());
-    export_tar_stream(name, &mut encoder, "WSL 正在流式导出并压缩", task)?;
-    encoder.finish().and_then(|file| file.sync_all()).map_err(archive_error)
+    let mut writer = PipelinedGzipWriter::new(output, level)?;
+    let stream_result = export_tar_stream(name, &mut writer, "WSL 正在流式导出并压缩", task);
+    let finish_result = writer.finish();
+    stream_result?;
+    finish_result
 }
 
 pub(super) fn export_tar(
     name: &str, output: &Path, stage: &'static str, task: &TaskReporter<'_>,
 ) -> Result<(), String> {
-    let mut file = File::create(output).map_err(archive_error)?;
-    export_tar_stream(name, &mut file, stage, task)?;
+    let file = File::create(output).map_err(archive_error)?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    export_tar_stream(name, &mut writer, stage, task)?;
+    writer.flush().map_err(archive_error)?;
+    let file = writer.into_inner().map_err(|e| archive_error(e.into_error()))?;
     file.sync_all().map_err(archive_error)
 }
 
@@ -151,28 +214,27 @@ fn export_tar_stream(
     let mut child = super::ManagedChild::spawn(&mut super::background_wsl(&["--export", name, "-"])).map_err(|error| format!("无法启动 WSL 流式导出：{error}"))?;
     let mut stream = child.take_stdout().unwrap();
     let mut diagnostics = child.take_stderr().unwrap();
-    let aborted = AtomicBool::new(false);
+    let aborted = CancelToken::new();
     let cancelled = task.cancelled;
     thread::scope(|scope| {
         let watchdog = scope.spawn(|| {
-            let started = Instant::now();
-            loop {
-                if cancelled.load(Ordering::Acquire) || aborted.load(Ordering::Acquire)
-                    || started.elapsed() >= Duration::from_secs(3600)
-                {
+            match child.wait_exit_any(Duration::from_secs(3600), &[cancelled, &aborted]) {
+                Ok(WaitOutcome::Exited(status)) => Ok(status),
+                Ok(WaitOutcome::Cancelled) => {
                     child.stop();
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err("任务已取消，未提交输出文件。".to_owned());
+                    if cancelled.is_cancelled() {
+                        Err("任务已取消，未提交输出文件。".to_owned())
+                    } else {
+                        Err("WSL 流式导出已中断或超时。".to_owned())
                     }
-                    return Err("WSL 流式导出已中断或超时。".to_owned());
                 }
-                match child.try_wait() {
-                    Ok(Some(status)) => return Ok(status),
-                    Ok(None) => thread::sleep(Duration::from_millis(80)),
-                    Err(error) => {
-                        child.stop();
-                        return Err(format!("无法读取 WSL 导出进程：{error}"));
-                    }
+                Ok(WaitOutcome::TimedOut) => {
+                    child.stop();
+                    Err("WSL 流式导出已中断或超时。".to_owned())
+                }
+                Err(error) => {
+                    child.stop();
+                    Err(format!("无法读取 WSL 导出进程：{error}"))
                 }
             }
         });
@@ -183,7 +245,7 @@ fn export_tar_stream(
             Ok::<_, std::io::Error>(retained)
         });
         let copied = transfer(&mut stream, output, stage, None, task);
-        if copied.is_err() { aborted.store(true, Ordering::Release); }
+        if copied.is_err() { aborted.cancel(); }
         drop(stream);
         let status = watchdog.join().map_err(|_| "无法回收 WSL 导出进程。")?;
         let diagnostics = stderr.join().map_err(|_| "无法读取 WSL 导出错误。")?
@@ -198,26 +260,136 @@ fn export_tar_stream(
     })
 }
 
-#[cfg(test)]
-fn decompress(input: &Path, output: &Path, task: &TaskReporter<'_>) -> Result<(), String> {
-    let mut reader = MultiGzDecoder::new(File::open(input).map_err(archive_error)?);
-    let mut writer = BufWriter::new(File::create(output).map_err(archive_error)?);
-    transfer(&mut reader, &mut writer, "正在解压备份", None, task)?;
-    writer.flush().map_err(archive_error)?;
-    writer.get_ref().sync_all().map_err(archive_error)
+#[cfg(windows)]
+pub(super) fn copy_virtual_disk(
+    source: &Path,
+    destination: &Path,
+    total: u64,
+    task: &TaskReporter<'_>,
+) -> Result<(), String> {
+    use std::{
+        ffi::c_void,
+        os::windows::ffi::OsStrExt,
+        panic::{catch_unwind, AssertUnwindSafe},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_REQUEST_ABORTED, E_INVALIDARG},
+        Storage::FileSystem::{
+            CopyFile2, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS,
+            COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL,
+            COPYFILE2_PROGRESS_CONTINUE, COPY_FILE_ENABLE_SPARSE_COPY,
+        },
+    };
+
+    const STAGE: &str = "正在复制 VHDX 磁盘";
+    task.check_cancelled()?;
+    (task.report)(TaskProgress {
+        stage: STAGE,
+        done: 0,
+        total: Some(total),
+        can_cancel: true,
+        bytes_per_second: None,
+    });
+
+    struct CopyState<'a> {
+        task: &'a TaskReporter<'a>,
+        total: u64,
+        previous: Instant,
+        last_reported: u64,
+    }
+
+    unsafe extern "system" fn on_progress(
+        message: *const COPYFILE2_MESSAGE,
+        context: *const c_void,
+    ) -> COPYFILE2_MESSAGE_ACTION {
+        let state = &mut *(context as *mut CopyState<'_>);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if state.task.cancelled.is_cancelled() {
+                return COPYFILE2_PROGRESS_CANCEL;
+            }
+            let msg = &*message;
+            if msg.Type == COPYFILE2_CALLBACK_CHUNK_FINISHED {
+                let chunk = msg.Info.ChunkFinished;
+                let done = chunk.uliTotalBytesTransferred;
+                let total = (chunk.uliTotalFileSize > 0)
+                    .then_some(chunk.uliTotalFileSize)
+                    .or(Some(state.total));
+                let elapsed = state.previous.elapsed();
+                if elapsed >= Duration::from_millis(150) {
+                    let speed = ((done.saturating_sub(state.last_reported)) as f64
+                        / elapsed.as_secs_f64()) as u64;
+                    (state.task.report)(TaskProgress {
+                        stage: STAGE,
+                        done,
+                        total,
+                        can_cancel: true,
+                        bytes_per_second: Some(speed),
+                    });
+                    state.previous = Instant::now();
+                    state.last_reported = done;
+                }
+            }
+            COPYFILE2_PROGRESS_CONTINUE
+        }));
+        result.unwrap_or(COPYFILE2_PROGRESS_CANCEL)
+    }
+
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let src_wide = wide(source);
+    let dst_wide = wide(destination);
+    let mut pb_cancel: i32 = 0;
+    let mut state = CopyState {
+        task,
+        total,
+        previous: Instant::now(),
+        last_reported: 0,
+    };
+    let mut params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: COPY_FILE_ENABLE_SPARSE_COPY,
+        pfCancel: &mut pb_cancel,
+        pProgressRoutine: Some(on_progress),
+        pvCallbackContext: ptr::from_mut(&mut state).cast(),
+    };
+    let mut hr = unsafe { CopyFile2(src_wide.as_ptr(), dst_wide.as_ptr(), &params) };
+    if hr == E_INVALIDARG {
+        params.dwCopyFlags = 0;
+        hr = unsafe { CopyFile2(src_wide.as_ptr(), dst_wide.as_ptr(), &params) };
+    }
+    if hr < 0 {
+        let aborted_hr = (0x8007_0000_u32 | ERROR_REQUEST_ABORTED) as i32;
+        if task.cancelled.is_cancelled() || hr == aborted_hr {
+            return Err("任务已取消，未提交输出文件。".into());
+        }
+        return Err(archive_error(std::io::Error::from_raw_os_error(hr)));
+    }
+    task.check_cancelled()?;
+    OpenOptions::new()
+        .write(true)
+        .open(destination)
+        .and_then(|file| file.sync_all())
+        .map_err(archive_error)
 }
 
-pub(super) fn copy_virtual_disk(source: &mut File, destination: &mut File, task: &TaskReporter<'_>) -> Result<(), String> {
-    let total = source.metadata().map_err(archive_error)?.len();
-    transfer(source, destination, "正在复制 VHDX 磁盘", Some(total), task)?;
-    destination.sync_all().map_err(archive_error)
+#[cfg(not(windows))]
+pub(super) fn copy_virtual_disk(
+    source: &Path,
+    destination: &Path,
+    total: u64,
+    task: &TaskReporter<'_>,
+) -> Result<(), String> {
+    let mut input = File::open(source).map_err(archive_error)?;
+    let mut output = File::create(destination).map_err(archive_error)?;
+    transfer(&mut input, &mut output, "正在复制 VHDX 磁盘", Some(total), task)?;
+    output.sync_all().map_err(archive_error)
 }
 
 fn transfer(
     source: &mut impl Read, destination: &mut impl Write, stage: &'static str,
     total: Option<u64>, task: &TaskReporter<'_>,
 ) -> Result<u64, String> {
-    let mut buffer = vec![0; 256 * 1024];
+    let mut buffer = vec![0; 1024 * 1024];
     let mut done = 0;
     (task.report)(TaskProgress { stage, done, total, can_cancel: true, bytes_per_second: None });
     let mut previous = Instant::now();
@@ -248,10 +420,7 @@ fn archive_error(error: std::io::Error) -> String { format!("归档读写失败�
 #[cfg(windows)]
 pub(super) fn free_space(path: &Path) -> Result<u64, String> {
     use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDiskFreeSpaceExW(directory: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-    }
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     if !wide.ends_with(&[0]) { wide.push(0); }
     let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
@@ -285,7 +454,7 @@ mod tests {
     #[test]
     fn interrupted_import_retains_only_its_own_stage() {
         let dir = tempfile::tempdir().unwrap();
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let task = TaskReporter { cancelled: &cancelled, scratch: &|_, _| Ok(()), report: &|_| {} };
         for interrupted in [true, false] {
             let mut stage = Scratch::new(dir.path(), "clone.tar", &task).unwrap();
@@ -299,47 +468,108 @@ mod tests {
 
     #[test]
     fn disk_copy_reports_total_and_honors_cancel() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.vhdx");
         let data = vec![0x42; 700_000];
         fs::write(&source, &data).unwrap();
-        let mut input = File::open(&source).unwrap();
-        let mut stage = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        let cancelled = AtomicBool::new(false);
+        let stage = tempfile::Builder::new()
+            .prefix("wsl-clone-")
+            .suffix(".vhdx.part")
+            .tempfile_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let cancelled = CancelToken::new();
         let event_seen = AtomicBool::new(false);
         let task = TaskReporter { cancelled: &cancelled, scratch: &|_, _| Ok(()), report: &|event| {
             assert_eq!(event.total, Some(data.len() as u64));
             assert!(event.can_cancel);
             event_seen.store(true, Ordering::Release);
         }};
-        copy_virtual_disk(&mut input, stage.as_file_mut(), &task).unwrap();
+        copy_virtual_disk(&source, &stage, data.len() as u64, &task).unwrap();
         assert!(event_seen.load(Ordering::Acquire));
-        assert_eq!(fs::read(stage.path()).unwrap(), data);
-        let mut input = File::open(&source).unwrap();
-        let mut stage = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-        cancelled.store(true, Ordering::Release);
-        assert!(copy_virtual_disk(&mut input, stage.as_file_mut(), &task).unwrap_err().contains("取消"));
-        assert_eq!(stage.as_file().metadata().unwrap().len(), 0);
-        assert_eq!(fs::read(source).unwrap(), data);
+        assert_eq!(fs::read(&stage).unwrap(), data);
+
+        let stage_cancel = tempfile::Builder::new()
+            .prefix("wsl-clone-")
+            .suffix(".vhdx.part")
+            .tempfile_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        cancelled.cancel();
+        assert!(copy_virtual_disk(&source, &stage_cancel, data.len() as u64, &task).unwrap_err().contains("取消"));
+        assert_eq!(fs::read(&source).unwrap(), data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_copy_preserves_sparse_allocation() {
+        use std::{io::Seek, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("sparse.vhdx");
+        {
+            let mut file = File::create(&source).unwrap();
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "temp dir filesystem should support sparse files");
+            file.set_len(16 * 1024 * 1024).unwrap();
+            file.seek(std::io::SeekFrom::End(-4096)).unwrap();
+            file.write_all(&[0x5A; 4096]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let stage = tempfile::Builder::new()
+            .prefix("wsl-clone-")
+            .suffix(".vhdx.part")
+            .tempfile_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let cancelled = CancelToken::new();
+        let task = TaskReporter { cancelled: &cancelled, scratch: &|_, _| Ok(()), report: &|_| {} };
+        copy_virtual_disk(&source, &stage, 16 * 1024 * 1024, &task).unwrap();
+        let sizes = crate::vhdx_sizes(&stage).unwrap();
+        assert_eq!(sizes.logical_bytes, 16 * 1024 * 1024);
+        assert!(sizes.sparse, "cloned disk must preserve sparse attribute");
+        assert!(sizes.allocated_bytes < sizes.logical_bytes, "allocated={} logical={}", sizes.allocated_bytes, sizes.logical_bytes);
     }
 
     #[test]
     fn gzip_round_trip_and_cancel() {
         let dir = tempfile::tempdir().unwrap();
         let data = vec![0xA5; 800_000];
-        let tar = dir.path().join("source.tar");
         let gzip = dir.path().join("source.tar.gz");
-        let restored = dir.path().join("restored.tar");
-        fs::write(&tar, &data).unwrap();
-        let cancelled = AtomicBool::new(false);
+        let cancelled = CancelToken::new();
         let task = TaskReporter { cancelled: &cancelled, report: &|_| {}, scratch: &|_, _| Ok(()) };
-        compress(&tar, &gzip, &task).unwrap();
+        {
+            let mut encoder = GzEncoder::new(BufWriter::new(File::create(&gzip).unwrap()), Compression::default());
+            let mut slice = &data[..];
+            transfer(&mut slice, &mut encoder, "WSL 正在流式导出并压缩", Some(data.len() as u64), &task).unwrap();
+            let writer = encoder.finish().unwrap();
+            writer.into_inner().unwrap().sync_all().unwrap();
+        }
         assert!(matches_gzip(&gzip).unwrap());
-        decompress(&gzip, &restored, &task).unwrap();
-        assert_eq!(fs::read(&restored).unwrap(), data);
+        let mut decoder = MultiGzDecoder::new(File::open(&gzip).unwrap());
+        let mut restored = Vec::new();
+        decoder.read_to_end(&mut restored).unwrap();
+        assert_eq!(restored, data);
+
         let cancel_on_progress = TaskReporter { cancelled: &cancelled, scratch: &|_, _| Ok(()), report: &|_| {
-            cancelled.store(true, Ordering::Release);
+            cancelled.cancel();
         }};
-        assert!(decompress(&gzip, &restored, &cancel_on_progress).unwrap_err().contains("取消"));
+        let mut slice = &data[..];
+        let mut sink = std::io::sink();
+        assert!(transfer(&mut slice, &mut sink, "WSL 正在流式导出并压缩", None, &cancel_on_progress).unwrap_err().contains("取消"));
     }
 }

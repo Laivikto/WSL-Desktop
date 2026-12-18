@@ -4,8 +4,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
-    thread,
-    time::Duration,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,9 +56,7 @@ pub(super) fn read_resources() -> Result<String, String> {
 pub(super) fn save_resources(cpu: &str, memory: &str, swap: &str) -> Result<String, String> {
     let values = resource_values(cpu, memory, swap)?;
     let path = global_config()?;
-    let current = read_config(&path)?;
-    let updated = update_section(&current, "wsl2", &values)?;
-    save_wslconfig(&path, &current, &updated, "资源设置")
+    save_wslconfig(&path, "资源设置", |current| update_section(current, "wsl2", &values))
 }
 
 pub fn read_wsl2_config() -> Result<Wsl2Config, String> {
@@ -88,11 +84,6 @@ pub fn format_wsl2_advanced(config: &Wsl2Config) -> String {
     }
 }
 
-pub(super) fn read_advanced() -> Result<String, String> {
-    let config = read_wsl2_config()?;
-    Ok(format_wsl2_advanced(&config))
-}
-
 pub(super) fn save_advanced(
     networking_mode: &str,
     dns_tunneling: &str,
@@ -108,24 +99,25 @@ pub(super) fn save_advanced(
         sparse_vhd,
     )?;
     let path = global_config()?;
-    let current = read_config(&path)?;
-    let updated = apply_advanced_edits(&current, &wsl2_edits, &experimental_edits)?;
-    save_wslconfig(&path, &current, &updated, "WSL 2 高级配置")
+    save_wslconfig(&path, "WSL 2 高级配置", |current| {
+        apply_advanced_edits(current, &wsl2_edits, &experimental_edits)
+    })
 }
 
 pub(super) fn manage_auto_proxy(value: Option<bool>) -> Result<String, String> {
     let path = global_config()?;
-    let current = read_config(&path)?;
     let Some(enabled) = value else {
+        let current = read_config(&path)?;
         let configured = read_wsl2_or_experimental(&current, "autoProxy");
         return Ok(match configured {
             Some(value) => format!("当前 WSL 配置：autoProxy={value}"),
             None => "WSL 未显式设置 autoProxy，当前使用宿主环境默认值。".into(),
         });
     };
-    let with_wsl2 = update_section(&current, "wsl2", &[("autoProxy", enabled.to_string())])?;
-    let updated = remove_section_keys(&with_wsl2, "experimental", &["autoProxy"])?;
-    save_wslconfig(&path, &current, &updated, "WSL 自动代理设置")
+    save_wslconfig(&path, "WSL 自动代理设置", |current| {
+        let with_wsl2 = update_section(current, "wsl2", &[("autoProxy", enabled.to_string())])?;
+        remove_section_keys(&with_wsl2, "experimental", &["autoProxy"])
+    })
 }
 
 fn apply_advanced_edits(
@@ -333,36 +325,23 @@ fn decode_config(bytes: &[u8]) -> String {
     format!("{bom}{}", String::from_utf16_lossy(&units))
 }
 
-fn write_config(path: &Path, parent: &Path, updated: &str, original: &str) -> Result<(), String> {
+fn write_config(path: &Path, parent: &Path, updated: &str) -> Result<(), String> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?;
     temporary
         .write_all(updated.trim_start_matches('\u{feff}').as_bytes())
         .map_err(io_error)?;
     temporary.as_file().sync_all().map_err(io_error)?;
-    if read_config(path)? != original {
-        return Err(".wslconfig 已被其他程序修改，请重新读取后保存。".into());
-    }
     temporary.persist(path).map_err(io_error)?;
     Ok(())
 }
 
-fn lock_wslconfig(file: &fs::File) -> std::io::Result<()> {
-    for delay in [5, 10, 20, 40, 80, 160, 320] {
-        match file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(delay)),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    file.try_lock().map_err(Into::into)
-}
-
-fn save_wslconfig(path: &Path, current: &str, updated: &str, label: &str) -> Result<String, String> {
+fn save_wslconfig(
+    path: &Path,
+    label: &str,
+    transform: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
     static WSLCONFIG_WRITE: Mutex<()> = Mutex::new(());
     let _writer = WSLCONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    if updated == current {
-        return Ok(format!("{label}未发生变化，无需修改 .wslconfig。"));
-    }
     let parent = path.parent().ok_or("找不到配置目录。")?;
     let guard = fs::OpenOptions::new()
         .create(true)
@@ -371,12 +350,19 @@ fn save_wslconfig(path: &Path, current: &str, updated: &str, label: &str) -> Res
         .write(true)
         .open(parent.join(".wslconfig.wsl-desktop.lock"))
         .map_err(io_error)?;
-    lock_wslconfig(&guard)
+    crate::lock_file_with_backoff(&guard)
         .map_err(|error| format!("有另一个窗口正在更新 WSL 配置，请稍后重试：{error}"))?;
-    if read_config(path)? != current {
-        return Err(".wslconfig 已被修改，请重新读取后保存。".into());
+    let original_bytes = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("无法读取 .wslconfig：{error}")),
+    };
+    let current = original_bytes.as_deref().map_or_else(String::new, decode_config);
+    let updated = transform(&current)?;
+    if updated == current {
+        return Ok(format!("{label}未发生变化，无需修改 .wslconfig。"));
     }
-    let backup = if path.exists() {
+    let backup = if let Some(original) = original_bytes.as_deref() {
         // Keep a bounded history instead of one permanent file per edit, which
         // previously accumulated in the user profile without limit.
         prune_config_backups(parent, CONFIG_BACKUP_KEEP);
@@ -384,17 +370,13 @@ fn save_wslconfig(path: &Path, current: &str, updated: &str, label: &str) -> Res
             .prefix(".wslconfig.backup-")
             .tempfile_in(parent)
             .map_err(io_error)?;
-        let original = fs::read(path).map_err(io_error)?;
-        if decode_config(&original) != current {
-            return Err(".wslconfig 已被修改，请重新读取后保存。".into());
-        }
-        backup.write_all(&original).map_err(io_error)?;
+        backup.write_all(original).map_err(io_error)?;
         backup.as_file().sync_all().map_err(io_error)?;
         Some(backup.keep().map_err(io_error)?.1)
     } else {
         None
     };
-    write_config(path, parent, updated, current)?;
+    write_config(path, parent, &updated)?;
     let mut message = format!("{label}已保存。下次停止全部 WSL 并重新启动后生效。");
     if let Some(backup) = backup {
         message.push_str(&format!("原配置备份：{}", backup.display()));
@@ -663,9 +645,10 @@ mod tests {
         let path = dir.path().join(".wslconfig");
         let (wsl2_edits, exp_edits) =
             advanced_wsl2_values("default", "", "", "default", "").unwrap();
-        let updated = apply_advanced_edits("", &wsl2_edits, &exp_edits).unwrap();
-        assert!(updated.is_empty(), "{updated:?}");
-        let msg = save_wslconfig(&path, "", &updated, "WSL 2 高级配置").unwrap();
+        let msg = save_wslconfig(&path, "WSL 2 高级配置", |current| {
+            apply_advanced_edits(current, &wsl2_edits, &exp_edits)
+        })
+        .unwrap();
         assert!(msg.contains("未发生变化"), "{msg}");
         assert!(!path.exists(), "missing .wslconfig must not be created on noop reset");
 
@@ -685,12 +668,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(40));
             drop(lock_file);
         });
-        let msg = save_wslconfig(
-            &config_path,
-            "[wsl2]\nmemory=4GB\n",
-            "[wsl2]\nmemory=8GB\n",
-            "资源设置",
-        )
+        let msg = save_wslconfig(&config_path, "资源设置", |_| {
+            Ok("[wsl2]\nmemory=8GB\n".to_owned())
+        })
         .unwrap();
         assert!(msg.contains("资源设置已保存"));
         release.join().unwrap();

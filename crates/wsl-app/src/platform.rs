@@ -155,21 +155,13 @@ pub fn windows_prefers_dark() -> Option<bool> {
 
 #[cfg(windows)]
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(owner: *mut core::ffi::c_void) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn CloseClipboard() -> i32;
-        fn SetClipboardData(format: u32, memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
-        fn GlobalLock(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-        fn GlobalUnlock(memory: *mut core::ffi::c_void) -> i32;
-        fn GlobalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    }
-    const GMEM_MOVEABLE: u32 = 0x0002;
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+    };
     const CF_UNICODETEXT: u32 = 13;
     let mut units: Vec<u16> = text.encode_utf16().collect();
     units.push(0);
@@ -254,15 +246,7 @@ fn window_handle(ui: &Dashboard) -> Option<windows_sys::Win32::Foundation::HWND>
 
 #[cfg(windows)]
 pub fn apply_dark_titlebar(ui: &Dashboard, dark: bool) {
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut core::ffi::c_void,
-            attribute: u32,
-            value: *const core::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     let Some(hwnd) = window_handle(ui) else { return };
     let value: i32 = if dark { 1 } else { 0 };
     for attribute in [20u32, 19u32] {

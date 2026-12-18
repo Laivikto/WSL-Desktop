@@ -1,10 +1,7 @@
 use crate::{i18n, proxy, TaskKind};
 use serde_json::{json, Value};
 use slint::SharedString;
-use std::{
-    path::Path,
-    sync::atomic::Ordering,
-};
+use std::path::Path;
 use wsl_core::{CompactMode, Management, TaskProgress, TaskReporter, Wsl2Config};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,7 +21,6 @@ pub enum TaskOp {
     MigrateWsl1,
     InstallOnline,
     InstallHermes,
-    OpenEditorAt,
     Compact,
 }
 
@@ -47,7 +43,6 @@ impl TaskOp {
             TaskKind::MigrateWsl1 => Self::MigrateWsl1,
             TaskKind::InstallOnline => Self::InstallOnline,
             TaskKind::InstallHermes => Self::InstallHermes,
-            TaskKind::OpenEditorAt => Self::OpenEditorAt,
             TaskKind::Compact => Self::Compact,
         })
     }
@@ -69,7 +64,6 @@ impl TaskOp {
             Self::MigrateWsl1 => TaskKind::MigrateWsl1,
             Self::InstallOnline => TaskKind::InstallOnline,
             Self::InstallHermes => TaskKind::InstallHermes,
-            Self::OpenEditorAt => TaskKind::OpenEditorAt,
             Self::Compact => TaskKind::Compact,
         }
     }
@@ -91,7 +85,6 @@ impl TaskOp {
             Self::MigrateWsl1 => "migrate-wsl1",
             Self::InstallOnline => "install-online",
             Self::InstallHermes => "install-hermes",
-            Self::OpenEditorAt => "open-editor-at",
             Self::Compact => "compact",
         }
     }
@@ -110,12 +103,11 @@ impl TaskOp {
                 7 => Some(Self::Ssh),
                 8 => Some(Self::CreateHermesEnv),
                 9 => Some(Self::OpenHermesTerm),
-                10 => Some(Self::OpenEditor),
+                10 | 15 => Some(Self::OpenEditor),
                 11 => Some(Self::CloneDistro),
                 12 => Some(Self::MigrateWsl1),
                 13 => Some(Self::InstallOnline),
                 14 => Some(Self::InstallHermes),
-                15 => Some(Self::OpenEditorAt),
                 16 => Some(Self::Compact),
                 _ => None,
             };
@@ -131,12 +123,11 @@ impl TaskOp {
             "ssh" => Some(Self::Ssh),
             "create-hermes-env" => Some(Self::CreateHermesEnv),
             "open-hermes-term" => Some(Self::OpenHermesTerm),
-            "open-editor" => Some(Self::OpenEditor),
+            "open-editor" | "open-editor-at" => Some(Self::OpenEditor),
             "clone-distro" => Some(Self::CloneDistro),
             "migrate-wsl1" => Some(Self::MigrateWsl1),
             "install-online" => Some(Self::InstallOnline),
             "install-hermes" => Some(Self::InstallHermes),
-            "open-editor-at" => Some(Self::OpenEditorAt),
             "compact" => Some(Self::Compact),
             _ => None,
         }
@@ -151,7 +142,6 @@ impl TaskOp {
                 | Self::Ssh
                 | Self::OpenHermesTerm
                 | Self::OpenEditor
-                | Self::OpenEditorAt
         )
     }
 
@@ -302,7 +292,7 @@ pub fn run_management(
                     });
                 }
             },
-            &|| task.cancelled.load(Ordering::Acquire),
+            task.cancelled,
         )?;
         task.phase("正在核对新发行版的注册信息", false);
         if wsl_core::distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name)) {
@@ -325,8 +315,7 @@ pub fn run_management(
             Management::Restore { distro: "Hermes-Agent", archive: first, destination: second, version: "2" }
         }
         TaskOp::OpenHermesTerm => Management::Hermes { distro: "Hermes-Agent" },
-        TaskOp::OpenEditor => Management::VsCode { distro: name },
-        TaskOp::OpenEditorAt => Management::VsCodeAt { distro: name, executable: first },
+        TaskOp::OpenEditor => Management::Editor { distro: name, executable: first },
         TaskOp::CloneDistro => Management::Clone { source: name, name: first, destination: second },
         TaskOp::MigrateWsl1 => {
             Management::MigrateWsl1 { source: name, name: first, destination: second }
@@ -393,19 +382,6 @@ pub fn wsl2_advanced_from_indices(
         _ => "",
     };
     [net_val, bool_val(dns), bool_val(fw), reclaim_val, bool_val(sparse)]
-}
-
-/// Render a byte count with a unit that keeps the number readable.
-pub fn human_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * 1024 * 1024;
-    match bytes {
-        b if b >= GIB => format!("{:.2} GiB", b as f64 / GIB as f64),
-        b if b >= MIB => format!("{:.1} MiB", b as f64 / MIB as f64),
-        b if b >= KIB => format!("{:.0} KiB", b as f64 / KIB as f64),
-        b => format!("{b} B"),
-    }
 }
 
 pub fn resource_input(text: &str, key: &str) -> String {

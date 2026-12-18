@@ -1,6 +1,55 @@
 use super::instance;
 use crate::run_wsl;
 
+const SSH_PROBE_SCRIPT: &str = r#"mode=$1
+if [ ! -d /run/systemd/system ]; then
+    printf 'WSLD_ERR=NO_SYSTEMD\n'
+    exit 0
+fi
+service=
+for candidate in ssh.service sshd.service; do
+    if systemctl cat "$candidate" >/dev/null 2>&1; then
+        service=$candidate
+        break
+    fi
+done
+if [ -z "$service" ]; then
+    printf 'WSLD_ERR=NO_SERVICE\n'
+    exit 0
+fi
+if [ "$service" = "sshd.service" ]; then
+    socket_name=sshd.socket
+else
+    socket_name=ssh.socket
+fi
+use_socket=0
+if [ "$mode" != "status" ]; then
+    if [ "$mode" = "stop" ] && systemctl cat "$socket_name" >/dev/null 2>&1; then
+        systemctl stop "$socket_name" || exit 1
+    fi
+    if [ "$mode" = "start" ] && { systemctl is-active --quiet "$socket_name" 2>/dev/null || systemctl is-enabled --quiet "$socket_name" 2>/dev/null; }; then
+        use_socket=1
+        unit=$socket_name
+    else
+        unit=$service
+    fi
+    systemctl "$mode" "$unit" || exit 1
+fi
+svc_state=$(systemctl show --property=ActiveState --value "$service" 2>/dev/null || true)
+sock_state=$(systemctl show --property=ActiveState --value "$socket_name" 2>/dev/null || true)
+printf 'WSLD_META=%s|%s|%s|%s\n' "$service" "$socket_name" "$use_socket" "$svc_state"
+printf 'WSLD_SOCK=%s\n' "$sock_state"
+if [ "$svc_state" = "active" ] || [ "$sock_state" = "active" ]; then
+    if command -v ss >/dev/null 2>&1; then printf 'SS\n'; ss -Hltn 2>/dev/null || true; fi
+    if command -v ip >/dev/null 2>&1; then printf 'IP\n'; ip -o addr show scope global 2>/dev/null || true; fi
+    if command -v sshd >/dev/null 2>&1; then printf 'CFG\n'; sshd -T 2>/dev/null || true;
+    elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null || true; fi
+    printf 'SOCKET\n'
+    for unit in ssh.socket sshd.socket; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then systemctl show -p Listen --value "$unit" 2>/dev/null || true; fi
+    done
+fi"#;
+
 pub(super) fn manage_ssh(distro: &str, mode: &str) -> Result<String, String> {
     let row = instance(distro)?;
     if row.running != Some(true) {
@@ -9,130 +58,72 @@ pub(super) fn manage_ssh(distro: &str, mode: &str) -> Result<String, String> {
     if !matches!(mode, "start" | "stop" | "status") {
         return Err("未知的 SSH 操作。".into());
     }
-    if run_wsl(&[
-        "--distribution",
-        &row.name,
-        "--exec",
-        "/bin/sh",
-        "-c",
-        "test -d /run/systemd/system",
-    ])
-    .is_err()
-    {
-        return Err("发行版须启用 systemd 并安装 OpenSSH Server。".into());
-    }
-    let service = ["ssh.service", "sshd.service"]
-        .into_iter()
-        .find(|service| {
-            run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", service]).is_ok()
-        })
-        .ok_or("发行版须启用 systemd 并安装 OpenSSH Server。")?;
-    let socket_name = if service == "sshd.service" { "sshd.socket" } else { "ssh.socket" };
-    let mut use_socket = false;
-    if mode != "status" {
-        if mode == "stop"
-            && run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", socket_name])
-                .is_ok()
-        {
-            run_wsl(&[
-                "--distribution",
-                &row.name,
-                "--user",
-                "root",
-                "--exec",
-                "systemctl",
-                "stop",
-                socket_name,
-            ])?;
-        }
-        use_socket = mode == "start"
-            && ["is-active", "is-enabled"].iter().any(|check| {
-                run_wsl(&[
-                    "--distribution",
-                    &row.name,
-                    "--exec",
-                    "systemctl",
-                    check,
-                    "--quiet",
-                    socket_name,
-                ])
-                .is_ok()
-            });
-        let unit = if use_socket { socket_name } else { service };
-        run_wsl(&["--distribution", &row.name, "--user", "root", "--exec", "systemctl", mode, unit])?;
-    }
-    let state = run_wsl(&[
-        "--distribution",
-        &row.name,
-        "--exec",
-        "systemctl",
-        "show",
-        "--property=ActiveState",
-        "--value",
-        service,
-    ])?;
-    let socket = run_wsl(&[
-        "--distribution",
-        &row.name,
-        "--exec",
-        "systemctl",
-        "show",
-        "--property=ActiveState",
-        "--value",
-        socket_name,
-    ])
-    .unwrap_or_default();
-    if mode == "start" && !ssh_started(use_socket, &state, &socket) {
-        return Err(format!(
-            "SSH 未进入运行状态：{service}={}, {socket_name}={}",
-            state.trim(),
-            socket.trim()
-        ));
-    }
-    if mode == "stop" && (state.trim() != "inactive" || socket.trim() == "active") {
-        return Err(format!(
-            "SSH 尚未确认关闭：{service}={}, {socket_name}={}",
-            state.trim(),
-            socket.trim()
-        ));
-    }
-    let listening = if state.trim() == "active" || socket.trim() == "active" {
-        ssh_listener(&row.name).unwrap_or_else(|error| format!("\n监听信息暂不可用：{error}"))
-    } else {
-        String::new()
-    };
-    Ok(format!(
-        "SSH 服务 {service}：{}{}{}",
-        state.trim(),
-        if socket.trim() == "active" { "；SSH 套接字正在监听" } else { "" },
-        listening
-    ))
-}
-
-fn ssh_started(use_socket: bool, service: &str, socket: &str) -> bool {
-    service.trim() == "active" || (use_socket && socket.trim() == "active")
-}
-
-/// Read the SSH listen address/port and the addresses the guest holds, then
-/// explain what a client on Windows can actually reach.
-fn ssh_listener(name: &str) -> Result<String, String> {
     let raw = run_wsl(&[
         "--distribution",
-        name,
+        &row.name,
         "--user",
         "root",
         "--exec",
         "/bin/sh",
         "-c",
-        "if command -v ss >/dev/null 2>&1; then printf 'SS\\n'; ss -Hltn 2>/dev/null; fi; \
-         if command -v ip >/dev/null 2>&1; then printf 'IP\\n'; ip -o addr show scope global 2>/dev/null; fi; \
-         if command -v sshd >/dev/null 2>&1; then printf 'CFG\\n'; sshd -T 2>/dev/null; \
-         elif [ -r /etc/ssh/sshd_config ]; then printf 'CFG\\n'; grep -Ei '^[[:space:]]*(Port|ListenAddress)' /etc/ssh/sshd_config 2>/dev/null; fi; \
-         printf 'SOCKET\\n'; for unit in ssh.socket sshd.socket; do \
-           if systemctl is-active --quiet \"$unit\"; then systemctl show -p Listen --value \"$unit\"; fi; \
-         done",
+        SSH_PROBE_SCRIPT,
+        "sh",
+        mode,
     ])?;
-    Ok(summarise_listeners(&raw))
+    parse_ssh_probe(mode, &raw)
+}
+
+fn parse_ssh_probe(mode: &str, raw: &str) -> Result<String, String> {
+    let mut service = "";
+    let mut socket_name = "";
+    let mut use_socket = false;
+    let mut state = "";
+    let mut socket = "";
+    let mut listener_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(err) = trimmed.strip_prefix("WSLD_ERR=") {
+            if matches!(err, "NO_SYSTEMD" | "NO_SERVICE") {
+                return Err("发行版须启用 systemd 并安装 OpenSSH Server。".into());
+            }
+        } else if let Some(meta) = trimmed.strip_prefix("WSLD_META=") {
+            let mut parts = meta.splitn(4, '|');
+            service = parts.next().unwrap_or("");
+            socket_name = parts.next().unwrap_or("");
+            use_socket = parts.next() == Some("1");
+            state = parts.next().unwrap_or("").trim();
+        } else if let Some(sock) = trimmed.strip_prefix("WSLD_SOCK=") {
+            socket = sock.trim();
+        } else {
+            listener_lines.push(line);
+        }
+    }
+    if service.is_empty() {
+        return Err("发行版须启用 systemd 并安装 OpenSSH Server。".into());
+    }
+    if mode == "start" && !ssh_started(use_socket, state, socket) {
+        return Err(format!(
+            "SSH 未进入运行状态：{service}={state}, {socket_name}={socket}"
+        ));
+    }
+    if mode == "stop" && (state != "inactive" || socket == "active") {
+        return Err(format!(
+            "SSH 尚未确认关闭：{service}={state}, {socket_name}={socket}"
+        ));
+    }
+    let listening = if state == "active" || socket == "active" {
+        summarise_listeners(&listener_lines.join("\n"))
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "SSH 服务 {service}：{state}{}{listening}",
+        if socket == "active" { "；SSH 套接字正在监听" } else { "" },
+    ))
+}
+
+fn ssh_started(use_socket: bool, service: &str, socket: &str) -> bool {
+    service.trim() == "active" || (use_socket && socket.trim() == "active")
 }
 
 /// Turn raw `ss`/`ip`/`sshd -T` output into a human-readable summary.
@@ -350,5 +341,19 @@ mod tests {
         let extra_cfg = "CFG\nportforwarding yes\nport 2222\nIP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
         let text = summarise_listeners(extra_cfg);
         assert!(text.contains("10.0.0.7:2222"), "{text}");
+    }
+
+    #[test]
+    fn parses_consolidated_ssh_probe_outputs() {
+        assert!(parse_ssh_probe("status", "WSLD_ERR=NO_SYSTEMD\n").unwrap_err().contains("systemd"));
+        assert!(parse_ssh_probe("status", "WSLD_ERR=NO_SERVICE\n").unwrap_err().contains("OpenSSH"));
+
+        let active = "WSLD_META=ssh.service|ssh.socket|1|inactive\nWSLD_SOCK=active\nSS\nLISTEN 0 128 0.0.0.0:22 0.0.0.0:*\nIP\n6: eth0 inet 172.20.1.5/20 brd 172.20.15.255 scope global eth0\n";
+        let msg = parse_ssh_probe("start", active).unwrap();
+        assert!(msg.contains("SSH 服务 ssh.service：inactive；SSH 套接字正在监听"), "{msg}");
+        assert!(msg.contains("172.20.1.5:22"), "{msg}");
+
+        let stop_fail = "WSLD_META=sshd.service|sshd.socket|0|inactive\nWSLD_SOCK=active\n";
+        assert!(parse_ssh_probe("stop", stop_fail).unwrap_err().contains("尚未确认关闭"));
     }
 }

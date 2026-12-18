@@ -15,8 +15,6 @@ export struct DistroRow {
 
 export struct CatalogRow { id: string, label: string }
 
-export struct SystemRow { name: string, id: string, pretty: string }
-
 export struct TaskRow {
     id: string,
     title: string,
@@ -26,8 +24,6 @@ export struct TaskRow {
     scratch: string,
     can-check: bool,
 }
-
-export struct Localized { zh: string, en: string, ja: string }
 
 export enum TaskKind {
     none,
@@ -46,8 +42,32 @@ export enum TaskKind {
     migrate-wsl1,
     install-online,
     install-hermes,
-    open-editor-at,
     compact,
+}
+
+export global AppState {
+    in-out property <int> language-index;
+    in-out property <bool> busy;
+    in-out property <bool> light-busy;
+    in-out property <bool> hermes-busy;
+    in-out property <bool> path-dialog-open;
+    in-out property <bool> management-active;
+    in-out property <bool> management-can-cancel;
+    in-out property <float> management-progress: -1;
+    in-out property <string> management-message;
+    in-out property <string> queue-notice;
+    in-out property <bool> queue-paused;
+    out property <bool> can-queue: !root.busy || root.management-active;
+    in-out property <string> active-source;
+    in-out property <string> active-target;
+    in-out property <TaskKind> active-kind: TaskKind.none;
+    pure callback same-name(string, string) -> bool;
+
+    public pure function available(name: string) -> bool {
+        return !(root.hermes-busy && root.same-name(name, "Hermes-Agent"))
+            && (!root.busy || (root.management-active && root.active-kind != TaskKind.resize && !root.light-busy
+                && (name == "" || (!root.same-name(name, root.active-source) && !root.same-name(name, root.active-target)))));
+    }
 }
 
 // ---------- cc-switch inspired palette ----------

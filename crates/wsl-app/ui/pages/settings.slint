@@ -1,5 +1,5 @@
 import { Button, CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
-import { Localized, Theme } from "../types.slint";
+import { AppState, Theme } from "../types.slint";
 
 export component SettingsPage inherits ScrollView {
     vertical-stretch: 1;
@@ -9,7 +9,6 @@ export component SettingsPage inherits ScrollView {
     in property <string> temporary-data-path;
     in property <string> wsl-diagnostic;
     in property <bool> wsl-diagnostic-busy;
-    in property <int> language-index;
     in property <string> language-error;
     in property <string> theme-mode;
     in property <string> mcp-config;
@@ -19,7 +18,7 @@ export component SettingsPage inherits ScrollView {
     in property <string> log-summary;
     in property <string> log-view-title;
     in property <string> log-view-text;
-    in property <Localized> log-empty-text;
+    in property <string> log-empty;
     in property <bool> log-view-busy;
     in property <bool> log-view-has-older;
     in-out property <bool> log-view-visible;
@@ -32,16 +31,11 @@ export component SettingsPage inherits ScrollView {
     in-out property <bool> pending-log-cleanup;
     in property <bool> log-busy;
     in property <string> log-notice;
-    in property <bool> path-dialog-open;
-    in property <bool> busy;
-    in property <bool> light-busy;
-    in property <bool> hermes-busy;
     in property <int> queued-count;
     in-out property <bool> pending-shutdown;
     in property <bool> failed;
     in property <string> message;
 
-    pure callback localize-value(Localized) -> string;
     callback check-wsl-environment();
     callback set-language(int);
     callback set-theme(string);
@@ -94,7 +88,7 @@ export component SettingsPage inherits ScrollView {
             Text { text: @tr("界面语言"); color: Theme.ink; vertical-alignment: center; }
             ComboBox {
                 width: 140px; model: ["简体中文", "English", "日本語"];
-                current-index: root.language-index;
+                current-index: AppState.language-index;
                 selected => { root.set-language(self.current-index); }
             }
             if root.language-error != "" : Text { text: root.language-error; color: Theme.danger; vertical-alignment: center; }
@@ -240,7 +234,7 @@ export component SettingsPage inherits ScrollView {
                         viewport-width: self.width;
                         Text {
                             width: parent.width - 12px;
-                            text: root.log-view-text == "" ? root.localize-value(root.log-empty-text) : root.log-view-text;
+                            text: root.log-view-text == "" ? root.log-empty : root.log-view-text;
                             color: Theme.ink; font-size: 11px;
                             font-family: "Consolas"; wrap: char-wrap;
                         }
@@ -254,7 +248,7 @@ export component SettingsPage inherits ScrollView {
                 HorizontalLayout {
                     spacing: 8px;
                     LineEdit { text <=> root.log-folder; placeholder-text: @tr("日志目录"); horizontal-stretch: 1; }
-                    Button { text: @tr("选择目录…"); enabled: !root.log-busy && !root.path-dialog-open; clicked => { root.pick-path(4, root.log-folder); } }
+                    Button { text: @tr("选择目录…"); enabled: !root.log-busy && !AppState.path-dialog-open; clicked => { root.pick-path(4, root.log-folder); } }
                     Button {
                         text: @tr("保存设置"); enabled: !root.log-busy;
                         clicked => {
@@ -282,7 +276,7 @@ export component SettingsPage inherits ScrollView {
                         { key: "info", label: @tr("常规") },
                         { key: "debug", label: @tr("详细") },
                     ] : Rectangle {
-                        height: 28px; width: root.language-index == 1 ? 124px : 80px;
+                        height: 28px; width: AppState.language-index == 1 ? 124px : 80px;
                         border-radius: 7px;
                         border-width: 1px;
                         border-color: root.log-level == choice.key ? Theme.accent : Theme.edge;
@@ -337,11 +331,11 @@ export component SettingsPage inherits ScrollView {
                     Text { text: @tr("关闭所有发行版"); color: Theme.ink; font-size: 15px; font-weight: 600; }
                     Text { text: @tr("终止 WSL 虚拟机并结束所有正在运行的发行版（wsl --shutdown）"); color: Theme.muted; font-size: 12px; wrap: word-wrap; }
                 }
-                if root.pending-shutdown : Button { text: @tr("取消"); enabled: !root.busy; clicked => { root.pending-shutdown = false; } }
+                if root.pending-shutdown : Button { text: @tr("取消"); enabled: !AppState.busy; clicked => { root.pending-shutdown = false; } }
                 Button {
                     text: root.pending-shutdown ? @tr("确认全部关闭") : @tr("全部关闭");
                     height: 34px;
-                    enabled: !root.busy && !root.light-busy && !root.hermes-busy && root.queued-count == 0;
+                    enabled: !AppState.busy && !AppState.light-busy && !AppState.hermes-busy && root.queued-count == 0;
                     clicked => {
                         if root.pending-shutdown { root.shutdown(); root.pending-shutdown = false; }
                         else { root.pending-shutdown = true; }

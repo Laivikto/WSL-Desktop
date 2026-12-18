@@ -1,5 +1,6 @@
 use super::{
-    format_bytes, instance, io_error, path_text, storage, wslconfig::resource_mib,
+    base_path_of, format_bytes, instance, io_error, path_text, registered_instance, storage,
+    wslconfig::resource_mib,
 };
 use crate::{
     archive::{self, TaskReporter},
@@ -7,7 +8,7 @@ use crate::{
 };
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
@@ -24,13 +25,6 @@ impl CompactMode {
             "" | "offline" => Ok(Self::Offline),
             "sparse" => Ok(Self::Sparse),
             other => Err(format!("未知的空间回收模式：{other}")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Offline => "offline",
-            Self::Sparse => "sparse",
         }
     }
 }
@@ -106,10 +100,7 @@ pub fn disk_snapshot(distro: &str) -> Result<DiskSnapshot, String> {
 }
 
 pub fn disk_snapshot_for(row: &Distribution) -> Result<DiskSnapshot, String> {
-    let disk = match row.base_path.as_deref() {
-        Some(path) if !path.trim().is_empty() => PathBuf::from(path),
-        _ => storage(&row.name)?,
-    };
+    let disk = base_path_of(row)?;
     let size = vhdx_sizes(&disk.join("ext4.vhdx"));
     let root_usage = match row.running {
         Some(true) => run_wsl(&["--distribution", &row.name, "--exec", "df", "-Pk", "/"])
@@ -191,13 +182,13 @@ fn run_fstrim(name: &str, task: &TaskReporter<'_>) -> Result<(), String> {
 }
 
 fn stop_distro_and_wait(name: &str) -> Result<(), String> {
-    if instance(name)?.running == Some(false) {
+    if !crate::is_distro_running(name)? {
         return Ok(());
     }
     run_wsl(&["--terminate", name])?;
     let until = Instant::now() + Duration::from_secs(15);
     loop {
-        if instance(name)?.running == Some(false) {
+        if !crate::is_distro_running(name)? {
             return Ok(());
         }
         if Instant::now() >= until {
@@ -212,11 +203,11 @@ pub(super) fn compact_vhdx(
     mode: CompactMode,
     task: &TaskReporter<'_>,
 ) -> Result<String, String> {
-    let row = instance(distro)?;
+    let row = registered_instance(distro)?;
     if row.version != Some(2) {
         return Err("空间回收需要 WSL 2 发行版。".into());
     }
-    let vhdx = storage(&row.name)?.join("ext4.vhdx");
+    let vhdx = base_path_of(&row)?.join("ext4.vhdx");
     let before = vhdx_sizes(&vhdx).ok_or_else(|| "找不到该发行版的 VHDX 磁盘文件。".to_owned())?;
     task.check_cancelled()?;
 
@@ -469,7 +460,7 @@ pub(super) fn move_distro(
     let target = super::lifecycle::new_directory(destination)?;
     // The VHDX is copied before the old one is dropped, so the target
     // volume must hold the whole disk; fail now, not after the copy.
-    if let Ok(disk) = storage(&row.name) {
+    if let Ok(disk) = base_path_of(&row) {
         if let Some(sizes) = vhdx_sizes(&disk.join("ext4.vhdx")) {
             archive::ensure_space(
                 target.parent().ok_or("找不到移动目标的上级目录。")?,
@@ -494,8 +485,12 @@ pub(super) fn resize_distro(
     size: &str,
     task: &TaskReporter<'_>,
 ) -> Result<String, String> {
-    let row = instance(distro)?;
-    if row.version != Some(2) || distributions()?.iter().any(|d| d.running != Some(false)) {
+    let all = distributions()?;
+    let row = all
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(distro.trim()))
+        .ok_or_else(|| format!("找不到发行版「{}」。", distro.trim()))?;
+    if row.version != Some(2) || all.iter().any(|d| d.running != Some(false)) {
         return Err("扩容前请先关闭全部 WSL 发行版。所选发行版须为 WSL 2。".into());
     }
     let mb = resource_mib(size)

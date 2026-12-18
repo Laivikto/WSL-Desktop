@@ -1,4 +1,4 @@
-use crate::{act, background_wsl, distributions, run_wsl_for, Action, ManagedChild, TaskReporter};
+use crate::{act, background_wsl, distributions, run_wsl_for, Action, ManagedChild, TaskReporter, WaitOutcome};
 use std::{io::Read, time::Duration};
 
 pub const DISTRO: &str = "Hermes-Agent";
@@ -143,22 +143,26 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
     };
     let stdout_thread = capture(Box::new(stdout), std::sync::Arc::clone(&tail));
     let stderr_thread = capture(Box::new(stderr), std::sync::Arc::clone(&tail));
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? { break status; }
-        if task.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+    let status = match child.wait_exit(timeout, Some(task.cancelled)) {
+        Ok(WaitOutcome::Exited(status)) => status,
+        Ok(WaitOutcome::Cancelled) => {
             child.stop();
             let _ = stdout_thread.join();
             let _ = stderr_thread.join();
             return Err("已请求停止 Hermes 安装。已下载的脚本可能已部分执行，请到专用终端核对。".into());
         }
-        if started.elapsed() >= timeout {
+        Ok(WaitOutcome::TimedOut) => {
             child.stop();
             let _ = stdout_thread.join();
             let _ = stderr_thread.join();
             return Err("等待 Hermes 安装超时。".into());
         }
-        std::thread::sleep(Duration::from_millis(200));
+        Err(error) => {
+            child.stop();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(error.to_string());
+        }
     };
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
