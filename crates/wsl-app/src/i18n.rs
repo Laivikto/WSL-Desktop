@@ -58,6 +58,7 @@ pub fn render(language: u8, id: &str, args: &[(&str, &str)]) -> String {
 const TASK_KINDS: &[&str] = &[
     "kind.move", "kind.resize", "kind.backup", "kind.restore", "kind.hermes_env",
     "kind.clone", "kind.migrate", "kind.install", "kind.hermes_install", "kind.compact",
+    "kind.compact_sparse",
 ];
 
 pub fn task_subject(subject: &str) -> String {
@@ -120,20 +121,30 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("已打开 Hermes-Agent 专用终端。", "Opened the Hermes-Agent terminal.", "Hermes-Agent ターミナルを開きました。"),
     ("等待 Hermes 安装超时。", "Hermes installation timed out.", "Hermes のインストールがタイムアウトしました。"),
     ("WSL 未显式设置 autoProxy，当前使用宿主环境默认值。", "autoProxy uses the host default.", "autoProxy はホストの既定値を使用します。"),
-    ("已向 VS Code 发出连接请求，WSL 扩展已安装。", "Connection requested. The VS Code WSL extension is installed.", "接続を要求しました。VS Code の WSL 拡張機能はインストール済みです。"),
-    ("已向 VS Code 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 ms-vscode-remote.remote-wsl，否则无法连接。", "Install ms-vscode-remote.remote-wsl in VS Code to connect.", "接続には VS Code で ms-vscode-remote.remote-wsl をインストールしてください。"),
     ("无法读取 Linux 主目录。", "Could not read the Linux home directory.", "Linux ホームディレクトリを取得できません。"),
     ("已有任务正在运行，请完成后重试。", "A task is running. Try again when it finishes.", "タスクの完了後に再試行してください。"),
     ("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。", "Enter a valid size such as 1.5 GiB or 1536 MB. Only swap can be zero.", "1.5 GiB や 1536 MB などの容量を入力してください。0 はスワップのみ指定できます。"),
     ("请输入大于 0 的有效磁盘容量（如 64 GiB、256GB 或 1TB）。", "Enter a valid disk size greater than 0 (such as 64 GiB, 256GB, or 1TB).", "0 より大きい有効なディスク容量（64 GiB、256GB、1TB など）を入力してください。"),
     ("请至少填写一项资源设置。", "Enter at least one resource setting.", "リソース設定を少なくとも 1 つ入力してください。"),
     ("请至少选择一项 WSL 2 高级配置。", "Select at least one WSL 2 advanced setting.", "WSL 2 詳細設定を少なくとも 1 つ選択してください。"),
-    ("未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。", "VS Code was not found. Specify the full path to Code.exe.", "VS Code が見つかりません。Code.exe のフルパスを指定してください。"),
-    ("请选择 VS Code 或 VS Code Insiders 的可执行文件。", "Select the VS Code or VS Code Insiders executable.", "VS Code または VS Code Insiders の実行ファイルを選択してください。"),
+    ("未在常用安装路径找到受支持的编辑器（VS Code、Cursor、Windsurf、VSCodium 或 Antigravity）。请手动指定编辑器路径。", "No supported editor (VS Code, Cursor, Windsurf, VSCodium, or Antigravity) was found. Specify the editor path manually.", "対応エディター（VS Code、Cursor、Windsurf、VSCodium、Antigravity）が見つかりません。実行ファイルのパスを指定してください。"),
     ("请选择受支持的编辑器可执行文件（VS Code、Cursor、Windsurf、VSCodium 或 Antigravity）。", "Choose a supported editor executable (VS Code, Cursor, Windsurf, VSCodium, or Antigravity).", "対応しているエディターの実行ファイル（VS Code、Cursor、Windsurf、VSCodium、Antigravity）を選択してください。"),
     ("空间回收需要 WSL 2 发行版。", "Space reclaim requires a WSL 2 distribution.", "領域の解放には WSL 2 ディストリビューションが必要です。"),
     ("找不到该发行版的 VHDX 磁盘文件。", "Could not find the VHDX disk file for this distribution.", "このディストリビューションの VHDX ディスクファイルが見つかりません。"),
     ("发行版尚未确认停止，无法执行空间回收。", "The distribution did not stop in time to reclaim space.", "ディストリビューションの停止を確認できなかったため、領域を解放できません。"),
+    ("发行版内未安装 fstrim，请先安装 util-linux（例如 sudo apt install util-linux）。", "fstrim is not installed in the distribution. Install util-linux first (for example: sudo apt install util-linux).", "ディストリビューション内に fstrim がありません。先に util-linux をインストールしてください（例: sudo apt install util-linux）。"),
+    ("已取消管理员授权，离线压缩未执行。", "Administrator approval was cancelled. Offline compaction did not run.", "管理者権限の承認がキャンセルされたため、オフライン圧縮は実行されませんでした。"),
+    ("离线压缩 VHDX 仅支持 Windows。", "Offline VHDX compaction is supported on Windows only.", "VHDX のオフライン圧縮は Windows のみ対応しています。"),
+    ("VHDX 路径包含无法安全传递给压缩工具的字符。", "The VHDX path contains characters that cannot be passed safely to the compaction tool.", "VHDX パスに圧縮ツールへ安全に渡せない文字が含まれています。"),
+    ("未能获取离线压缩进程句柄。", "Could not acquire the offline compaction process handle.", "オフライン圧縮プロセスのハンドルを取得できませんでした。"),
+    ("等待离线压缩 VHDX 完成超时。", "Timed out waiting for offline VHDX compaction to finish.", "オフライン VHDX 圧縮の完了待ちがタイムアウトしました。"),
+    ("无法读取离线压缩进程退出状态。", "Could not read the exit status of offline VHDX compaction.", "オフライン VHDX 圧縮プロセスの終了コードを読み取れません。"),
+    ("任务已取消，已中断当前操作。", "Task cancelled and aborted the current operation.", "タスクをキャンセルし、現在の操作を中断しました。"),
+    ("正在停止发行版并启用稀疏 VHDX", "Stopping the distribution and enabling sparse VHDX", "ディストリビューションを停止し、スパース VHDX を有効にしています"),
+    ("正在发行版内执行 fstrim 释放空闲块", "Releasing unused blocks inside the distribution (fstrim)", "ディストリビューション内で fstrim を実行して未使用ブロックを解放しています"),
+    ("正在停止发行版以准备离线压缩 VHDX", "Stopping the distribution before offline VHDX compaction", "オフライン VHDX 圧縮のためディストリビューションを停止しています"),
+    ("正在离线压缩虚拟磁盘（VHDX）", "Compacting virtual disk (VHDX) offline", "仮想ディスク（VHDX）をオフラインで圧縮しています"),
+    ("正在停止发行版并核对磁盘占用", "Stopping the distribution and verifying disk usage", "ディストリビューションを停止してディスク使用量を確認しています"),
     ("正在发行版内释放未使用的数据块（fstrim）", "Releasing unused blocks inside the distribution (fstrim)", "ディストリビューション内の未使用ブロックを解放しています（fstrim）"),
     ("正在停止发行版并启用稀疏 VHDX 回收空间", "Stopping the distribution and enabling sparse VHDX reclaim", "ディストリビューションを停止し、スパース VHDX による領域解放を実行しています"),
     ("无法确认源发行版的 WSL 版本。", "Could not determine the source distribution's WSL version.", "移行元のディストリビューションの WSL バージョンを確認できませんでした。"),
@@ -309,7 +320,11 @@ const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
     ("无法取得任务锁，请确认其他 WSL Desktop 窗口没有正在执行的任务。",
         "Could not acquire the task lock. Check that no other WSL Desktop window is running a task. ",
         "タスクロックを取得できません。他の WSL Desktop ウィンドウがタスクを実行していないか確認してください。"),
-    ("无效的 ", "Invalid ", "無効な "),
+    ("指定的编辑器可执行文件不存在：", "Specified editor executable does not exist: ", "指定されたエディターの実行ファイルが存在しません："),
+    ("未知的空间回收模式：", "Unknown space reclaim mode: ", "不明な領域解放モードです："),
+    ("执行 fstrim 失败：", "fstrim failed: ", "fstrim の実行に失敗しました："),
+    ("无法请求管理员权限执行 VHDX 压缩（", "Failed to request administrator elevation for VHDX compaction (", "VHDX 圧縮の管理者昇格を要求できませんでした（"),
+    ("离线压缩 VHDX 失败（", "Offline VHDX compaction failed (", "オフライン VHDX 圧縮に失敗しました（"),
 ];
 
 const TASK_RESULTS: &[(&str, &str, &str)] = &[
@@ -330,6 +345,43 @@ fn render_task_result(language: u8, message: &str) -> Option<String> {
     }
 
     let (name, status) = message.strip_prefix('「')?.rsplit_once('」')?;
+    if let Some(rest) = status.strip_prefix("空间回收已完成（") {
+        if let Some((mode_zh, detail)) = rest.split_once("）：磁盘实际占用 ") {
+            let mode = match mode_zh {
+                "离线安全压缩" => pick("offline compaction", "オフライン圧縮"),
+                "稀疏模式" => pick("sparse mode", "スパースモード"),
+                other => other,
+            };
+            if let Some((sizes, tail)) = detail.strip_suffix("）。").and_then(|s| s.split_once("（释放 ")) {
+                if let Some((freed, logical)) = tail.split_once("，逻辑上限 ") {
+                    return Some(if language == 2 {
+                        format!("「{name}」の領域を解放しました（{mode}）：実使用量 {sizes}（{freed} 解放・論理上限 {logical}）。")
+                    } else {
+                        format!("Reclaimed space for “{name}” ({mode}): allocated {sizes} (freed {freed}, logical cap {logical}).")
+                    });
+                }
+            }
+        }
+    }
+    if let Some(rest) = status.strip_prefix("已完成") {
+        if let Some((mode_zh, detail)) = rest.split_once("：磁盘实际占用 ") {
+            let mode = match mode_zh {
+                "离线安全压缩" => pick("offline compaction", "オフライン圧縮"),
+                "稀疏模式" => pick("sparse mode", "スパースモード"),
+                other => other,
+            };
+            if let Some((allocated, logical)) = detail
+                .strip_suffix("，暂无可立即释放的空闲空间）。")
+                .and_then(|s| s.split_once("（逻辑上限 "))
+            {
+                return Some(if language == 2 {
+                    format!("「{name}」の{mode}が完了しました：実使用量 {allocated}（論理上限 {logical}・今すぐ解放できる空き領域はありません）。")
+                } else {
+                    format!("Completed {mode} for “{name}”: allocated {allocated} (logical cap {logical}, no immediate free space to reclaim).")
+                });
+            }
+        }
+    }
     if let Some(rest) = status.strip_prefix("空间回收已完成：VHDX ") {
         if let Some((sizes, freed)) = rest.strip_suffix("）。").and_then(|s| s.split_once("（释放 ")) {
             return Some(if language == 2 {
@@ -404,6 +456,104 @@ pub fn render_notice(language: u8, message: &str) -> String {
     if let Some(error) = message.strip_prefix("日志管理失败：") {
         return render(language, "logs.error", &[("error", error)]);
     }
+    if let Some((key, value)) = message.strip_prefix("无效的 ").and_then(|rest| rest.split_once(" 选项：")) {
+        return if ja {
+            format!("無効な {key} オプション：{value}")
+        } else {
+            format!("Invalid {key} option: {value}")
+        };
+    }
+    if let Some((section, _)) = message
+        .strip_prefix(".wslconfig 中有多个 [")
+        .and_then(|rest| rest.split_once("] 区段，请先合并。"))
+    {
+        return if ja {
+            format!(".wslconfig に複数の [{section}] セクションがあります。先に統合してください。")
+        } else {
+            format!("Multiple [{section}] sections exist in .wslconfig. Merge them first.")
+        };
+    }
+    if let Some(label) = message.strip_suffix("未发生变化，无需修改 .wslconfig。") {
+        let translated_label = match label {
+            "资源设置" => if ja { "リソース設定" } else { "Resource settings" },
+            "WSL 2 高级配置" => if ja { "WSL 2 詳細設定" } else { "WSL 2 advanced settings" },
+            "WSL 自动代理设置" => if ja { "WSL 自動プロキシ設定" } else { "WSL auto proxy settings" },
+            other => other,
+        };
+        return if ja {
+            format!("{translated_label}は変更されていないため、.wslconfig を更新しませんでした。")
+        } else {
+            format!("{translated_label} unchanged; .wslconfig was not modified.")
+        };
+    }
+    if let Some(rest) = message.strip_prefix("已用 ").or_else(|| message.strip_prefix("已向 ")) {
+        let (path_prefix, after_who) = if message.starts_with("已用 ") {
+            let (path, tail) = rest.split_once(" 向 ").unwrap_or(("", rest));
+            (Some(path), tail)
+        } else {
+            (None, rest)
+        };
+        if let Some((editor, status)) = after_who.split_once(" 发出连接请求") {
+            let core = if status == "，WSL 扩展已安装。" {
+                if ja {
+                    format!("接続を要求しました。{editor} の WSL 拡張機能はインストール済みです。")
+                } else {
+                    format!("Connection requested. The {editor} WSL extension is installed.")
+                }
+            } else if let Some(ext) = status
+                .strip_prefix("，但尚未安装 WSL 扩展。请在扩展面板安装 ")
+                .and_then(|s| s.strip_suffix("，否则无法连接。"))
+            {
+                if ja {
+                    format!("接続には {editor} で {ext} をインストールしてください。")
+                } else {
+                    format!("Connection requested, but the WSL extension is missing. Install {ext} in {editor} to connect.")
+                }
+            } else if let Some(err) = status.strip_prefix("。无法确认 WSL 扩展：") {
+                if ja {
+                    format!("{editor} を起動しました。WSL 拡張機能を確認できません：{err}")
+                } else {
+                    format!("{editor} launched. Could not verify the WSL extension: {err}")
+                }
+            } else {
+                String::new()
+            };
+            if !core.is_empty() {
+                return match path_prefix {
+                    Some(path) => format!("{path} · {core}"),
+                    None => core,
+                };
+            }
+        }
+    }
+    if let Some((editor, err)) = message.strip_prefix("无法运行 ").and_then(|s| s.split_once(" 扩展查询：")) {
+        return if ja {
+            format!("{editor} の拡張機能クエリを実行できません：{err}")
+        } else {
+            format!("Could not query {editor} extensions: {err}")
+        };
+    }
+    if let Some(editor) = message.strip_prefix("无法读取 ").and_then(|s| s.strip_suffix(" 扩展列表。")) {
+        return if ja {
+            format!("{editor} の拡張機能一覧を取得できません。")
+        } else {
+            format!("Could not read the {editor} extension list.")
+        };
+    }
+    if let Some(editor) = message.strip_suffix(" 扩展查询超时。") {
+        return if ja {
+            format!("{editor} の拡張機能クエリがタイムアウトしました。")
+        } else {
+            format!("{editor} extension query timed out.")
+        };
+    }
+    if let Some(editor) = message.strip_suffix(" 扩展查询没有成功返回。") {
+        return if ja {
+            format!("{editor} の拡張機能クエリが正常に終了しませんでした。")
+        } else {
+            format!("{editor} extension query did not succeed.")
+        };
+    }
     if let Some((result, error)) = message.split_once("\n更新临时归档记录失败：") {
         let warning = if ja { "一時アーカイブの記録を更新できません：" } else { "Could not update temporary archive record: " };
         return format!("{}\n{warning}{error}", render_notice(language, result));
@@ -454,6 +604,10 @@ pub fn render_notice(language: u8, message: &str) -> String {
             ("未能读取监听地址，请确认 ss 或 ip 命令可用，并且 SSH 服务已启动。", "Check that ss or ip is available and the SSH service is running.", "ss または ip が使用可能で SSH サービスが起動しているか確認してください。"),
             ("从 Windows 用 ssh 用户名@地址 连接；能否跨主机访问还取决于 WSL 网络模式与主机防火墙。", "Connect from Windows with ssh user@address. Remote access depends on WSL networking and the host firewall.", "Windows から ssh ユーザー名@アドレス で接続します。外部からの接続は WSL ネットワークとホストのファイアウォールに依存します。"),
             ("注册目录：", "Registered directory: ", "登録先："), ("VHDX 文件长度：", "VHDX size: ", "VHDX サイズ："),
+            ("磁盘实际占用：", "Allocated on disk: ", "実ディスク使用量："),
+            ("（逻辑上限 ", " (logical cap ", "（論理上限 "),
+            ("，稀疏模式）", ", sparse)", "・スパース）"),
+            ("）\n", ")\n", "）\n"),
             ("Linux 根文件系统：总容量 ", "Linux root filesystem: total ", "Linux ルート：合計 "),
             (" · 已用 ", " · Used ", " · 使用済み "), (" · 可用 ", " · Available ", " · 空き "),
             ("Linux 磁盘用量暂不可用：", "Linux usage unavailable: ", "Linux 使用量を取得できません："),
@@ -539,11 +693,28 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Choose the parent folder for the installation",
             "インストール先の親フォルダーを選択",
         ),
-        "dialog.pick_code" => ("选择 Code.exe", "Choose Code.exe", "Code.exe を選択"),
+        "dialog.pick_code" => ("选择编辑器可执行文件", "Choose Editor Executable", "エディターの実行ファイルを選択"),
         "dialog.filter_backup" => ("WSL 备份", "WSL backup", "WSL バックアップ"),
         "dialog.filter_archive" => ("压缩归档", "Compressed archive", "圧縮アーカイブ"),
         "dialog.filter_tar" => ("TAR 归档", "TAR archive", "TAR アーカイブ"),
-        "dialog.filter_vscode" => ("Visual Studio Code", "Visual Studio Code", "Visual Studio Code"),
+        "dialog.filter_vscode" => ("支持的编辑器", "Supported Editors", "対応エディター"),
+        "editor.auto" => ("自动检测", "Auto-detect", "自動検出"),
+        "editor.custom" => ("自定义路径", "Custom path", "カスタムパス"),
+        "editor.default_saved" => (
+            "已将「{editor}」设为默认编辑器。",
+            "Set “{editor}” as the default editor.",
+            "「{editor}」を既定のエディターに設定しました。",
+        ),
+        "editor.reset_auto" => (
+            "已恢复自动检测默认编辑器。",
+            "Restored automatic default editor detection.",
+            "既定のエディター設定を自動検出に戻しました。",
+        ),
+        "editor.invalid" => (
+            "请选择有效的受支持编辑器可执行文件。",
+            "Select a valid supported editor executable.",
+            "有効な対応エディターの実行ファイルを選択してください。",
+        ),
         // ---- backend result text ----
         "proxy.saved" => (
             "应用测试代理已保存。可点击「测试连接」验证。",
@@ -784,7 +955,8 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "kind.migrate" => ("搬迁 WSL 1", "Migrate WSL 1", "WSL 1 を移行"),
         "kind.install" => ("在线安装", "Online install", "オンラインインストール"),
         "kind.hermes_install" => ("安装 Hermes", "Install Hermes", "Hermes をインストール"),
-        "kind.compact" => ("回收磁盘空间", "Reclaim disk space", "ディスク領域を解放"),
+        "kind.compact" => ("回收磁盘空间（离线压缩）", "Reclaim disk space (offline compact)", "ディスク領域を解放（オフライン圧縮）"),
+        "kind.compact_sparse" => ("回收磁盘空间（稀疏模式）", "Reclaim disk space (sparse)", "ディスク領域を解放（スパース）"),
         "task.default_location" => ("WSL 默认位置", "WSL default location", "WSL 既定の場所"),
         // ---- log summary ----
         "logs.summary_first" => (
@@ -814,14 +986,42 @@ mod tests {
 
     #[test]
     fn localises_compact_and_new_diagnostic_messages() {
-        let shrunk = render_notice(1, "「Ubuntu」空间回收已完成：VHDX 10.00 GiB → 6.00 GiB（释放 4.00 GiB）。");
-        assert!(shrunk.contains("Reclaimed space") && shrunk.contains("freed 4.00 GiB"), "{shrunk}");
-        let sparse = render_notice(2, "「Ubuntu」已启用稀疏模式：VHDX 当前为 4.00 GiB（暂无可立即释放的空闲空间）。");
-        assert!(sparse.contains("スパース VHDX"), "{sparse}");
+        let shrunk = render_notice(1, "「Ubuntu」空间回收已完成（离线安全压缩）：磁盘实际占用 10.00 GiB → 6.00 GiB（释放 4.00 GiB，逻辑上限 20.00 GiB）。");
+        assert!(shrunk.contains("Reclaimed space") && shrunk.contains("offline compaction") && shrunk.contains("freed 4.00 GiB") && shrunk.contains("logical cap 20.00 GiB"), "{shrunk}");
+        let unchanged = render_notice(2, "「Ubuntu」已完成稀疏模式：磁盘实际占用 4.00 GiB（逻辑上限 10.00 GiB，暂无可立即释放的空闲空间）。");
+        assert!(unchanged.contains("スパースモード") && unchanged.contains("論理上限 10.00 GiB"), "{unchanged}");
+        let disk = render_notice(1, "注册目录：D:\\WSL\\Ubuntu\n磁盘实际占用：4.00 GiB（逻辑上限 20.00 GiB，稀疏模式）\n发行版已停止，启动后可读取 Linux 磁盘用量。");
+        assert!(disk.contains("Allocated on disk: 4.00 GiB (logical cap 20.00 GiB, sparse)"), "{disk}");
+        let disk_regular = render_notice(1, "注册目录：D:\\WSL\\Ubuntu\n磁盘实际占用：4.00 GiB（逻辑上限 20.00 GiB）\n发行版已停止，启动后可读取 Linux 磁盘用量。");
+        assert!(disk_regular.contains("Allocated on disk: 4.00 GiB (logical cap 20.00 GiB)\n"), "{disk_regular}");
+        assert!(!disk_regular.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || matches!(c, '（' | '）')), "{disk_regular}");
+        assert_eq!(render_notice(1, "无效的 networkingMode 选项：foo"), "Invalid networkingMode option: foo");
+        assert_eq!(render_notice(2, "无效的 sparseVhd 选项：foo"), "無効な sparseVhd オプション：foo");
+        assert!(render_notice(1, "已向 Cursor 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 anysphere.remote-wsl，否则无法连接。").contains("Install anysphere.remote-wsl in Cursor"));
         assert!(render_notice(1, "日志管理失败：disk full").contains("Log management failed: disk full"));
         assert!(render_notice(1, "WSL 2 高级配置已保存。下次停止全部 WSL 并重新启动后生效。").contains("WSL 2 advanced settings saved."));
         assert!(render_notice(1, "请输入大于 0 的有效磁盘容量（如 64 GiB、256GB 或 1TB）。").contains("greater than 0"));
         assert!(render(1, "hermes.stopping_panel", &[]).contains("Stopping"));
+        assert_eq!(render_notice(1, "WSL 2 高级配置未发生变化，无需修改 .wslconfig。"), "WSL 2 advanced settings unchanged; .wslconfig was not modified.");
+
+        // Ensure English renderings contain zero CJK leakage.
+        for sample in [
+            "无效的 networkingMode 选项：foo",
+            "已向 Cursor 发出连接请求，WSL 扩展已安装。",
+            "已用 C:/Cursor.exe 向 Cursor 发出连接请求，但尚未安装 WSL 扩展。请在扩展面板安装 anysphere.remote-wsl，否则无法连接。",
+            "无法运行 VSCodium 扩展查询：timeout",
+            "「Ubuntu」空间回收已完成（稀疏模式）：磁盘实际占用 8.00 GiB → 4.00 GiB（释放 4.00 GiB，逻辑上限 16.00 GiB）。",
+            "发行版内未安装 fstrim，请先安装 util-linux（例如 sudo apt install util-linux）。",
+            "已取消管理员授权，离线压缩未执行。",
+            "WSL 2 高级配置未发生变化，无需修改 .wslconfig。",
+            ".wslconfig 中有多个 [experimental] 区段，请先合并。",
+        ] {
+            let en = render_notice(1, sample);
+            assert!(
+                !en.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+                "CJK leaked into English translation of {sample:?}: {en:?}"
+            );
+        }
     }
 
     #[test]

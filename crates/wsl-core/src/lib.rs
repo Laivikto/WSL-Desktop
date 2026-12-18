@@ -7,8 +7,9 @@ mod archive;
 pub mod hermes;
 pub use archive::{TaskProgress, TaskReporter};
 pub use management::{
-    disk_snapshot, manage, read_wsl2_config, resource_mib, DiskSnapshot, Management, RootUsage,
-    Wsl2Config,
+    detected_editors, disk_snapshot, disk_snapshot_for, editor_display_name,
+    format_wsl2_advanced, manage, read_wsl2_config, resource_mib, vhdx_sizes, CompactMode,
+    DiskSnapshot, EditorInfo, Management, RootUsage, VhdxSize, Wsl2Config,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct Distribution {
     pub base_path: Option<String>,
     /// VHDX file length on Windows, distinct from Linux filesystem capacity.
     pub vhdx_bytes: Option<u64>,
+    /// Physical bytes allocated on disk for `ext4.vhdx` (differs from `vhdx_bytes` for sparse disks).
+    pub vhdx_allocated_bytes: Option<u64>,
 }
 
 /// Result of inspecting a distribution's `/etc/os-release`.
@@ -438,8 +441,22 @@ fn run_wsl_for(args: &[&str], timeout: Duration) -> Result<String, String> {
     run_wsl_tracked(args, timeout, &mut false)
 }
 
+pub(crate) fn run_wsl_cancellable(args: &[&str], timeout: Duration, task: &TaskReporter<'_>) -> Result<String, String> {
+    run_wsl_inner(args, timeout, &mut false, Some(task.cancelled))
+}
+
 // A stopped client does not guarantee that the WSL service stopped importing.
 fn run_wsl_tracked(args: &[&str], timeout: Duration, interrupted: &mut bool) -> Result<String, String> {
+    run_wsl_inner(args, timeout, interrupted, None)
+}
+
+fn run_wsl_inner(
+    args: &[&str],
+    timeout: Duration,
+    interrupted: &mut bool,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
     let mut child = ManagedChild::spawn(&mut background_wsl(args)).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 "未找到 wsl.exe。请在 Windows 终端运行 wsl --status 检查 WSL 安装情况。".into()
@@ -453,6 +470,13 @@ fn run_wsl_tracked(args: &[&str], timeout: Duration, interrupted: &mut bool) -> 
     let stderr = thread::spawn(move || read_tail(err_pipe));
     let started = Instant::now();
     loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            *interrupted = true;
+            child.stop();
+            let _ = stdout.join();
+            let _ = stderr.join();
+            return Err("任务已取消，已中断当前操作。".into());
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let out = stdout.join().unwrap_or_default();
@@ -568,6 +592,7 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
             u8::try_from(n).ok().filter(|v| matches!(v, 1 | 2))
         });
         rows.push(Distribution { name, version, running: None, base_path: string(&key, "BasePath"), vhdx_bytes: None,
+            vhdx_allocated_bytes: None,
             default: default.as_ref().is_some_and(|d| d.eq_ignore_ascii_case(&id)) });
     }
     Ok(rows)
@@ -577,17 +602,22 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
 pub fn registered_only() -> Result<Vec<Distribution>, String> {
     registered_from_registry().map(|mut rows| {
         for row in &mut rows {
-            row.vhdx_bytes = disk_file_length(row.version, row.base_path.as_deref());
+            let (logical, allocated) = disk_file_sizes(row.version, row.base_path.as_deref());
+            row.vhdx_bytes = logical;
+            row.vhdx_allocated_bytes = allocated;
         }
         rows
     })
 }
 
-fn disk_file_length(version: Option<u8>, base_path: Option<&str>) -> Option<u64> {
-    if version != Some(2) { return None; }
-    let file = PathBuf::from(base_path?).join("ext4.vhdx");
-    let metadata = std::fs::metadata(file).ok()?;
-    metadata.is_file().then_some(metadata.len())
+fn disk_file_sizes(version: Option<u8>, base_path: Option<&str>) -> (Option<u64>, Option<u64>) {
+    if version != Some(2) { return (None, None); }
+    let Some(base_path) = base_path else { return (None, None); };
+    let file = PathBuf::from(base_path).join("ext4.vhdx");
+    match vhdx_sizes(&file) {
+        Some(sizes) => (Some(sizes.logical_bytes), Some(sizes.allocated_bytes)),
+        None => (None, None),
+    }
 }
 
 /// Query WSL without starting or changing any distribution.
@@ -618,13 +648,14 @@ pub fn distributions() -> Result<Vec<Distribution>, String> {
         let entry = metadata.iter().find(|row| row.name.eq_ignore_ascii_case(name));
         let version = version.or_else(|| entry.and_then(|row| row.version));
         let base_path = entry.and_then(|row| row.base_path.clone());
-        let vhdx_bytes = disk_file_length(version, base_path.as_deref());
+        let (vhdx_bytes, vhdx_allocated_bytes) = disk_file_sizes(version, base_path.as_deref());
         Distribution {
             name: name.into(),
             version,
             default: if verbose.is_empty() { entry.is_some_and(|row| row.default) } else { default },
             base_path,
             vhdx_bytes,
+            vhdx_allocated_bytes,
             running: running.as_ref().map(|list| names(list).any(|line| line.eq_ignore_ascii_case(name))),
         }
     }).collect())

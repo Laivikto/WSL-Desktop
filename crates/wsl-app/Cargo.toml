@@ -1,7 +1,8 @@
 [package]
 name = "wsl-desktop"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
+rust-version = "1.93"
 
 [dependencies]
 slint = { version = "=1.15.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06"] }

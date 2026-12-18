@@ -9,10 +9,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
       - name: Check Slint translations
         shell: pwsh
         run: |
-          $ui = Get-Content -Raw -Encoding utf8 crates/wsl-app/ui/main.slint
+          $ui = (Get-ChildItem -Path crates/wsl-app/ui -Filter *.slint -Recurse | Sort-Object FullName | ForEach-Object { Get-Content -Raw -Encoding utf8 $_.FullName }) -join "`n"
           $keys = [regex]::Matches($ui,'@tr\("((?:[^"\\]|\\.)*)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
           foreach ($lang in 'en','ja') {
               $po = Get-Content -Raw -Encoding utf8 "crates/wsl-app/translations/$lang/LC_MESSAGES/wsl-desktop.po"
@@ -94,9 +95,11 @@ jobs:
           $notesPath = Join-Path dist "release-notes.md"
           $notes = @(
               "## Windows x64"
+              "Download **WSL-Desktop.exe** below, close the previous version, and replace the executable while keeping your settings, task records, and distributions."
+              ""
               "下载下方的 **WSL-Desktop.exe**，退出旧版后替换原程序即可。请保留原目录中的配置、任务记录和发行版文件。"
               ""
-              "### 本次更新"
+              "### Changes / 本次更新"
               $changes
               ""
               "### SHA-256"

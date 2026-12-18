@@ -1,0 +1,69 @@
+export struct DistroRow {
+    name: string,
+    badge: string,
+    mark: string,
+    tint: color,
+    running: bool,
+    state-known: bool,
+    is-default: bool,
+    os-id: string,
+    os-pretty: string,
+    os-known: bool,
+    storage-path: string,
+    disk-size: string,
+}
+
+export struct CatalogRow { id: string, label: string }
+
+export struct SystemRow { name: string, id: string, pretty: string }
+
+export struct TaskRow {
+    id: string,
+    title: string,
+    subject: string,
+    status: string,
+    detail: string,
+    scratch: string,
+    can-check: bool,
+}
+
+export struct Localized { zh: string, en: string, ja: string }
+
+export enum TaskKind {
+    none,
+    read-resources,
+    save-resources,
+    disk-info,
+    move-distro,
+    resize,
+    backup,
+    restore,
+    ssh,
+    create-hermes-env,
+    open-hermes-term,
+    open-editor,
+    clone-distro,
+    migrate-wsl1,
+    install-online,
+    install-hermes,
+    open-editor-at,
+    compact,
+}
+
+// ---------- cc-switch inspired palette ----------
+export global Theme {
+    in-out property <bool> dark;
+    out property <color> canvas:      dark ? #121923 : #eef2f6;
+    out property <color> sidebar:     dark ? #192534 : #223349;
+    out property <color> card:        dark ? #1c2837 : #ffffff;
+    out property <color> card-alt:    dark ? #233244 : #f7f9fc;
+    out property <color> edge:        dark ? #35465a : #d5dfe9;
+    out property <color> ink:         dark ? #edf3fa : #1d2c40;
+    out property <color> muted:       dark ? #adbbcc : #4d6279;
+    out property <color> accent:      dark ? #9cc7ff : #245da8;
+    out property <color> accent-soft: dark ? #274367 : #e4effc;
+    out property <color> chip:        dark ? #273c56 : #eaf0f6;
+    out property <color> green:       dark ? #5dd6a8 : #10a37f;
+    out property <color> danger:      dark ? #ff8a8a : #d13438;
+    out property <color> warn:        dark ? #ffc266 : #b45309;
+}

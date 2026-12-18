@@ -1,0 +1,129 @@
+import { ComboBox } from "std-widgets.slint";
+
+// Recognized distributions have embedded badges. Unknown systems use a letter.
+export component BrandBadge inherits Rectangle {
+    in property <string> mark;
+    in property <color> tint;
+    in property <string> os-id;
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: root.tint;
+    clip: true;
+    // subtle inner highlight (cc-switch style)
+    Rectangle {
+        width: parent.width;
+        height: parent.height / 2;
+        background: #ffffff18;
+    }
+    property <image> brand-icon: root.os-id == "ubuntu" ? @image-url("../assets/distro-ubuntu.svg")
+            : root.os-id == "debian" ? @image-url("../assets/distro-debian.svg")
+            : root.os-id == "fedora" ? @image-url("../assets/distro-fedora.svg")
+            : root.os-id == "arch" ? @image-url("../assets/distro-arch.svg")
+            : root.os-id == "alpine" ? @image-url("../assets/distro-alpine.svg")
+            : root.os-id == "mint" ? @image-url("../assets/distro-mint.svg")
+            : @image-url("");
+    if root.brand-icon.width > 0 : Image {
+        source: root.brand-icon;
+        width: 25px; height: 25px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        image-fit: contain;
+    }
+    if root.brand-icon.width == 0 : Text {
+        text: root.mark;
+        color: white;
+        font-size: 18px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component QuietControl inherits Rectangle {
+    in property <image> icon-source;
+    in property <string> label;
+    in property <string> caption;
+    in property <color> ink;
+    in property <color> highlight;
+    in property <color> accent;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+
+    border-radius: 8px;
+    background: root.selected || hit.has-hover || keys.has-focus ? root.highlight : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: root.accent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+
+    if root.selected : Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2;
+        width: 3px; height: 18px; border-radius: 2px; background: root.accent;
+    }
+    Image {
+        width: 18px; height: 18px;
+        x: root.caption == "" ? (parent.width - self.width) / 2 : 12px;
+        y: (parent.height - self.height) / 2;
+        source: root.icon-source;
+        image-fit: contain;
+        colorize: (root.danger ? #d13438 : root.selected ? root.accent : root.ink).with-alpha(root.enabled ? 1 : 0.4);
+    }
+    if root.caption != "" : Text {
+        x: 42px; height: parent.height;
+        text: root.caption;
+        color: root.selected ? root.accent : root.ink;
+        font-size: 13px;
+        font-weight: root.selected ? 600 : 450;
+        vertical-alignment: center;
+    }
+    keys := FocusScope {
+        width: 0px; height: 0px; enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked(); return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        width: parent.width; height: parent.height;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Preserves selection across `@tr(...)` model rebuilds when switching UI language.
+export component StableComboBox inherits ComboBox {
+    in-out property <int> selected-index: 0;
+    callback selection-changed(int);
+
+    function sync-selection() {
+        if self.selected-index < 0 || self.selected-index >= self.model.length {
+            if self.current-index != -1 { self.current-index = -1; }
+            if self.current-value != "" { self.current-value = ""; }
+        } else {
+            if self.current-index != self.selected-index {
+                self.current-index = self.selected-index;
+            }
+            if self.current-value != self.model[self.selected-index] {
+                self.current-value = self.model[self.selected-index];
+            }
+        }
+    }
+
+    init => { self.sync-selection(); }
+    changed selected-index => { self.sync-selection(); }
+    changed model => { self.sync-selection(); }
+    selected => {
+        if root.selected-index != self.current-index {
+            root.selected-index = self.current-index;
+        }
+        root.selection-changed(self.current-index);
+    }
+}

@@ -1,0 +1,89 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { CatalogRow, Theme } from "../types.slint";
+
+export component CatalogPage inherits VerticalLayout {
+    spacing: 12px;
+
+    in property <[CatalogRow]> catalog;
+    in property <string> queue-notice;
+    in property <string> catalog-message;
+    in property <bool> catalog-busy;
+    in property <bool> busy;
+    in property <bool> queue-paused;
+    in property <bool> can-queue;
+    in property <bool> path-dialog-open;
+    in-out property <string> pending-install;
+    in-out property <string> install-location;
+
+    callback pick-path(int, string);
+    callback install-at(string, string);
+
+    if root.queue-notice != "" : Text { text: root.queue-notice; color: Theme.accent; wrap: word-wrap; }
+    Text { text: root.catalog-message; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: @tr("安装到"); color: Theme.ink; font-size: 12px; vertical-alignment: center; }
+        LineEdit {
+            text <=> root.install-location;
+            horizontal-stretch: 1;
+            height: 34px;
+            placeholder-text: @tr("留空则装到 WSL 默认位置，或填写尚不存在的新目录");
+        }
+        Button {
+            text: @tr("选上级…");
+            enabled: root.can-queue && !root.path-dialog-open;
+            clicked => { root.pick-path(5, root.install-location); }
+        }
+    }
+    if root.pending-install != "" : Rectangle {
+        background: Theme.card; border-width: 1px; border-color: Theme.edge; border-radius: 10px;
+        VerticalLayout {
+            padding: 12px; spacing: 8px;
+            Text {
+                text: @tr("是否下载并安装「{}」？", root.pending-install) + " "
+                    + (root.install-location == "" ? @tr("将使用 WSL 默认位置。")
+                        : @tr("将安装到 {}（须不存在）。", root.install-location));
+                color: Theme.ink; wrap: word-wrap; font-size: 13px;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: @tr("取消"); clicked => { root.pending-install = ""; } }
+                Button {
+                    text: root.busy || root.queue-paused ? @tr("加入安装队列") : @tr("确认安装");
+                    primary: true; enabled: !root.catalog-busy;
+                    clicked => {
+                        root.install-at(root.pending-install, root.install-location);
+                        root.pending-install = "";
+                    }
+                }
+            }
+        }
+    }
+    ScrollView {
+        vertical-stretch: 1; viewport-width: self.width;
+        VerticalLayout {
+            width: parent.width; padding-right: 6px; spacing: 10px;
+            for row in root.catalog : Rectangle {
+                height: 68px; background: Theme.card; border-color: Theme.edge; border-width: 1px; border-radius: 12px;
+                HorizontalLayout {
+                    padding: 14px; spacing: 12px;
+                    Rectangle {
+                        width: 36px; height: 36px; border-radius: 10px; background: Theme.accent-soft;
+                        Text { text: "+"; color: Theme.accent; font-size: 20px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; alignment: center; spacing: 3px;
+                        Text { text: row.label; color: Theme.ink; font-size: 15px; font-weight: 600; overflow: elide; }
+                        Text { text: row.id; color: Theme.muted; font-size: 12px; overflow: elide; }
+                    }
+                    Button {
+                        text: @tr("安装"); width: 70px; height: 32px;
+                        enabled: !root.catalog-busy;
+                        clicked => { root.pending-install = row.id; }
+                    }
+                }
+            }
+        }
+    }
+}

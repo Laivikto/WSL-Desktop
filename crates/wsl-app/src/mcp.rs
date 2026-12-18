@@ -1,6 +1,9 @@
 use serde_json::{json, Value};
 use std::{fs::OpenOptions, io::{self, BufRead, Read, Write}, path::Path};
-use wsl_core::{act, disk_snapshot, distributions, environment_report, read_wsl2_config, Action, DiskSnapshot};
+use wsl_core::{
+    act, disk_snapshot, disk_snapshot_for, distributions, environment_report, read_wsl2_config,
+    Action, DiskSnapshot, Wsl2Config,
+};
 
 const VERSION: &str = "2025-11-25";
 
@@ -21,7 +24,7 @@ pub fn serve() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut initialized = false;
-    let data = super::data_dir();
+    let data = crate::platform::data_dir();
     // Follow the log folder the user configured, so the audit trail lands next
     // to the other logs instead of an unrelated hard-coded `logs` directory.
     let audit_dir = super::logging::Settings::load(&data)
@@ -49,8 +52,10 @@ pub fn serve() -> io::Result<()> {
                     let tool = request["params"]["name"].as_str()
                         .filter(|name| matches!(*name, "wsl_list" | "wsl_start" | "wsl_stop" | "wsl_environment" | "wsl_disk_info" | "wsl_config"))
                         .unwrap_or("unknown");
+                    let target = audit_target_for_request(&request, tool, allowed);
                     let context = json!({"windows_user": windows_user, "client_declared": client,
                         "server_pid": std::process::id(), "sequence": sequence, "tool": tool, "scope": allowed,
+                        "target": target,
                     });
                     match audit(&audit_dir, &context, "requested") {
                         Ok(()) => {
@@ -82,6 +87,20 @@ pub fn serve() -> io::Result<()> {
 
 fn safe_label(label: &str) -> String {
     label.chars().filter(|ch| !ch.is_control()).take(100).collect()
+}
+
+fn audit_target_for_request(request: &Value, tool: &str, allowed: Option<&str>) -> Option<String> {
+    match tool {
+        "wsl_disk_info" => allowed.map(str::to_owned).or_else(|| {
+            request["params"]["arguments"]["distro"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(safe_label)
+        }),
+        "wsl_start" | "wsl_stop" => allowed.map(str::to_owned),
+        _ => None,
+    }
 }
 
 /// A distribution name that is safe to pass to `wsl.exe` as an argument.
@@ -185,7 +204,7 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
                         })
                     } else {
                         distributions().and_then(|rows| {
-                            let content: Vec<_> = rows.into_iter().map(|row| match disk_snapshot(&row.name) {
+                            let content: Vec<_> = rows.into_iter().map(|row| match disk_snapshot_for(&row) {
                                 Ok(snapshot) => snapshot_json(snapshot),
                                 Err(error) => json!({"name": row.name, "error": error}),
                             }).collect();
@@ -194,21 +213,7 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
                     }
                 }
                 Some("wsl_config") => read_wsl2_config().and_then(|cfg| {
-                    serde_json::to_string(&json!({
-                        "path": cfg.path,
-                        "exists": cfg.exists,
-                        "wsl2": {
-                            "processors": cfg.processors,
-                            "memory": cfg.memory,
-                            "swap": cfg.swap,
-                            "autoProxy": cfg.auto_proxy,
-                            "networkingMode": cfg.networking_mode,
-                            "dnsTunneling": cfg.dns_tunneling,
-                            "firewall": cfg.firewall,
-                            "autoMemoryReclaim": cfg.auto_memory_reclaim,
-                            "sparseVhd": cfg.sparse_vhd,
-                        }
-                    })).map_err(|error| error.to_string())
+                    serde_json::to_string(&wsl_config_json(&cfg)).map_err(|error| error.to_string())
                 }),
                 Some(name @ ("wsl_start" | "wsl_stop")) if allowed.is_some() => {
                     let target = allowed.unwrap();
@@ -295,6 +300,26 @@ fn parse_disk_info_args(args: &Value, allowed: Option<&str>) -> Result<Option<St
     Ok(requested)
 }
 
+fn wsl_config_json(cfg: &Wsl2Config) -> Value {
+    json!({
+        "path": cfg.path,
+        "exists": cfg.exists,
+        "wsl2": {
+            "processors": cfg.processors,
+            "memory": cfg.memory,
+            "swap": cfg.swap,
+            "autoProxy": cfg.auto_proxy,
+            "networkingMode": cfg.networking_mode,
+            "dnsTunneling": cfg.dns_tunneling,
+            "firewall": cfg.firewall,
+        },
+        "experimental": {
+            "autoMemoryReclaim": cfg.auto_memory_reclaim,
+            "sparseVhd": cfg.sparse_vhd,
+        }
+    })
+}
+
 fn snapshot_json(snapshot: DiskSnapshot) -> Value {
     let root_usage = match snapshot.root_usage {
         Ok(Some(usage)) => json!({
@@ -311,6 +336,8 @@ fn snapshot_json(snapshot: DiskSnapshot) -> Value {
         "running": snapshot.running,
         "storage_path": snapshot.storage_path,
         "vhdx_bytes": snapshot.vhdx_bytes,
+        "vhdx_allocated_bytes": snapshot.vhdx_allocated_bytes,
+        "vhdx_sparse": snapshot.vhdx_sparse,
         "root_usage": root_usage,
     })
 }
@@ -378,7 +405,41 @@ mod tests {
         let reply = handle(&cfg, &mut true, None).unwrap();
         assert_eq!(reply["result"]["isError"], false);
         let parsed: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(parsed.get("path").is_some() && parsed["wsl2"].is_object(), "{parsed}");
+        assert!(parsed.get("path").is_some() && parsed["wsl2"].is_object() && parsed["experimental"].is_object(), "{parsed}");
+
+        let sample = Wsl2Config {
+            path: r"C:\Users\demo\.wslconfig".into(),
+            exists: true,
+            networking_mode: Some("mirrored".into()),
+            auto_memory_reclaim: Some("gradual".into()),
+            sparse_vhd: Some("true".into()),
+            ..Default::default()
+        };
+        let split = wsl_config_json(&sample);
+        assert_eq!(split["wsl2"]["networkingMode"], "mirrored");
+        assert!(split["wsl2"].get("autoMemoryReclaim").is_none());
+        assert!(split["wsl2"].get("sparseVhd").is_none());
+        assert_eq!(split["experimental"]["autoMemoryReclaim"], "gradual");
+        assert_eq!(split["experimental"]["sparseVhd"], "true");
+
+        let disk_req = json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"wsl_disk_info","arguments":{"distro":"Ubuntu\n"}}});
+        assert_eq!(audit_target_for_request(&disk_req, "wsl_disk_info", None).as_deref(), Some("Ubuntu"));
+        assert_eq!(audit_target_for_request(&disk_req, "wsl_disk_info", Some("dev")).as_deref(), Some("dev"));
+        assert_eq!(audit_target_for_request(&json!({}), "wsl_disk_info", None), None);
+
+        let snap = snapshot_json(DiskSnapshot {
+            name: "Ubuntu".into(),
+            version: Some(2),
+            running: Some(false),
+            storage_path: r"D:\WSL\Ubuntu".into(),
+            vhdx_bytes: Some(2048),
+            vhdx_allocated_bytes: Some(1024),
+            vhdx_sparse: Some(true),
+            root_usage: Ok(None),
+        });
+        assert_eq!(snap["vhdx_bytes"], 2048);
+        assert_eq!(snap["vhdx_allocated_bytes"], 1024);
+        assert_eq!(snap["vhdx_sparse"], true);
     }
 
     #[test]

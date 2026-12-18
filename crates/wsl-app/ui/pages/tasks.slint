@@ -1,0 +1,90 @@
+import { Button, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { TaskRow, Theme } from "../types.slint";
+
+export component TasksPage inherits VerticalLayout {
+    spacing: 10px;
+
+    in property <string> queue-notice;
+    in property <string> task-check-result;
+    in property <bool> task-check-running;
+    in property <bool> queue-paused;
+    in property <bool> busy;
+    in property <bool> management-active;
+    in property <string> management-message;
+    in property <bool> management-can-cancel;
+    in property <float> management-progress;
+    in property <string> task-history-error;
+    in property <[string]> queued-tasks;
+    in property <[TaskRow]> task-records;
+
+    callback resume-queue();
+    callback cancel-management();
+    callback remove-queued(int);
+    callback inspect-task(string);
+
+    if root.queue-notice != "" : Text { text: root.queue-notice; color: Theme.accent; wrap: word-wrap; }
+    if root.task-check-result != "" : Text { text: root.task-check-result; color: Theme.ink; wrap: word-wrap; font-size: 12px; }
+    if root.queue-paused : HorizontalLayout {
+        spacing: 10px;
+        Text { text: @tr("队列已暂停。请核对下方等待项，再继续执行。"); color: Theme.warn; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        Button { text: @tr("继续队列"); primary: true; enabled: !root.busy; clicked => { root.resume-queue(); } }
+    }
+    if root.management-active && root.management-message != "" : HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.management-message; color: Theme.accent; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; }
+        if root.management-can-cancel : Button { text: @tr("取消任务"); clicked => { root.cancel-management(); } }
+    }
+    if root.management-progress >= 0 : ProgressIndicator { progress: root.management-progress; }
+    if root.task-history-error != "" : Text { text: root.task-history-error; color: Theme.danger; wrap: word-wrap; }
+    if root.task-records.length == 0 && root.queued-tasks.length == 0 && root.task-history-error == "" : Text { text: @tr("还没有任务记录。"); color: Theme.muted; }
+    ScrollView {
+        vertical-stretch: 1;
+        viewport-width: self.width;
+        VerticalLayout {
+            width: parent.width;
+            padding-right: 10px;
+            spacing: 8px;
+            for waiting[index] in root.queued-tasks : Rectangle {
+                border-radius: 9px; background: Theme.card; border-width: 1px; border-color: Theme.edge;
+                HorizontalLayout {
+                    padding: 10px; spacing: 8px;
+                    Text { text: @tr("等待中 · ") + waiting; color: Theme.ink; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                    Button { text: @tr("移除"); clicked => { root.remove-queued(index); } }
+                }
+            }
+            for task in root.task-records : Rectangle {
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: Theme.edge;
+                background: Theme.card;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 5px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: task.title; color: Theme.ink; font-size: 15px; font-weight: 650; horizontal-stretch: 1; }
+                        Text {
+                            text: task.status == "已完成" ? @tr("已完成")
+                                : task.status == "待核对" ? @tr("待核对")
+                                : task.status == "进行中" ? @tr("进行中")
+                                : task.status == "已取消" ? @tr("已取消")
+                                : task.status == "未完成" ? @tr("未完成") : task.status;
+                            color: task.status == "已完成" ? Theme.green : task.status == "待核对" ? Theme.warn : Theme.accent; font-weight: 650;
+                        }
+                    }
+                    Text { text: task.subject; color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                    Text { text: task.detail; color: Theme.ink; wrap: word-wrap; font-size: 12px; }
+                    if task.scratch != "" : Text { text: task.scratch; color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                    if task.status == "待核对" : Text {
+                        text: @tr("任务结果未确认。请核对发行版列表、目标目录或备份文件，再决定是否重试。");
+                        color: Theme.warn; wrap: word-wrap; font-size: 12px;
+                    }
+                    if task.status == "待核对" && task.can-check : Button {
+                        text: @tr("核对当前结果"); enabled: !root.task-check-running;
+                        clicked => { root.inspect-task(task.id); }
+                    }
+                }
+            }
+        }
+    }
+}

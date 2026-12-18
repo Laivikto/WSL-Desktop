@@ -1,6 +1,7 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=assets/wsl.png");
     println!("cargo:rerun-if-changed=translations");
     slint_build::compile_with_config(
@@ -124,11 +125,25 @@ fn vswhere_install_path() -> Option<PathBuf> {
 }
 
 fn rc_in_msvc_root(msvc: &std::path::Path) -> Option<String> {
-    let versions = std::fs::read_dir(msvc).ok()?;
-    for version in versions.flatten() {
+    let mut versions: Vec<PathBuf> = std::fs::read_dir(msvc)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    versions.sort_by_cached_key(|path| {
+        path.file_name()?
+            .to_str()?
+            .split('.')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+    });
+    for version in versions.into_iter().rev() {
         for host in ["Hostx64/x64", "Hostx64/x86", "Hostx86/x64", "Hostx86/x86"] {
-            let candidate = version.path().join("bin").join(host).join("rc.exe");
-            if candidate.is_file() { return Some(candidate.to_string_lossy().into_owned()); }
+            let candidate = version.join("bin").join(host).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
     }
     None
@@ -185,7 +200,9 @@ fn registry_kits_root(key: &str) -> Option<PathBuf> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout.lines().find_map(|line| {
         let (_, rest) = line.split_once("KitsRoot10")?;
-        let (_, value) = rest.split_once("REG_SZ")?;
+        let (_, value) = rest
+            .split_once("REG_EXPAND_SZ")
+            .or_else(|| rest.split_once("REG_SZ"))?;
         let path = value.trim();
         (!path.is_empty()).then(|| PathBuf::from(path))
     })

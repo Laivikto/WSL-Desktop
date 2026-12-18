@@ -1,0 +1,93 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { StableComboBox } from "../components.slint";
+import { Theme } from "../types.slint";
+
+export component NetworkPage inherits ScrollView {
+    vertical-stretch: 1;
+    viewport-width: self.width;
+
+    in-out property <int> proxy-mode;
+    in-out property <string> proxy-address;
+    in-out property <string> proxy-username;
+    in-out property <string> proxy-password;
+    in-out property <string> proxy-bypass;
+    in-out property <string> proxy-test-url;
+    in property <string> proxy-notice;
+    in property <bool> proxy-busy;
+
+    callback proxy-action(int);
+
+    VerticalLayout {
+        width: parent.width;
+        padding-right: 8px;
+        spacing: 12px;
+
+        Rectangle {
+            background: Theme.card; border-width: 1px; border-color: Theme.edge; border-radius: 10px;
+            VerticalLayout {
+                padding: 14px; spacing: 9px;
+                Text { text: @tr("应用连接测试"); color: Theme.ink; font-size: 15px; font-weight: 650; }
+                Text { text: @tr("Hermes 安装可使用已保存的无认证代理。选择直连时，安装会沿用 WSL 环境。WSL 在线安装使用自己的网络设置。"); color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: @tr("代理模式"); width: 84px; vertical-alignment: center; color: Theme.ink; }
+                    StableComboBox {
+                        width: 150px;
+                        model: [@tr("直连"), @tr("跟随 Windows"), @tr("自定义代理")];
+                        selected-index <=> root.proxy-mode;
+                        enabled: !root.proxy-busy;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.proxy-mode == 2 : VerticalLayout {
+                    spacing: 9px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: @tr("代理地址"); width: 84px; vertical-alignment: center; color: Theme.ink; }
+                        LineEdit { text <=> root.proxy-address; placeholder-text: @tr("例如 http://127.0.0.1:7890"); enabled: !root.proxy-busy; horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: @tr("代理认证"); width: 84px; vertical-alignment: center; color: Theme.ink; }
+                        LineEdit { text <=> root.proxy-username; placeholder-text: @tr("账号（可选）"); accessible-label: @tr("代理账号"); enabled: !root.proxy-busy; horizontal-stretch: 1; }
+                        LineEdit { input-type: password; text <=> root.proxy-password; placeholder-text: @tr("密码（可选）"); accessible-label: @tr("代理密码"); enabled: !root.proxy-busy; horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: @tr("绕过名单"); width: 84px; vertical-alignment: center; color: Theme.ink; }
+                        LineEdit { text <=> root.proxy-bypass; placeholder-text: @tr("例如 localhost, 127.0.0.1, example.com"); enabled: !root.proxy-busy; horizontal-stretch: 1; }
+                    }
+                    Text { text: @tr("用逗号分隔。域名同时匹配其子域名，填 * 时所有地址均直连。"); color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: @tr("测试地址"); width: 84px; vertical-alignment: center; color: Theme.ink; }
+                    LineEdit { text <=> root.proxy-test-url; placeholder-text: "https://www.microsoft.com/"; enabled: !root.proxy-busy; horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 8px; alignment: LayoutAlignment.end;
+                    Button { text: @tr("保存"); enabled: !root.proxy-busy; clicked => { root.proxy-action(0); } }
+                    Button { text: @tr("测试连接"); primary: true; enabled: !root.proxy-busy; clicked => { root.proxy-action(1); } }
+                }
+            }
+        }
+
+        Rectangle {
+            background: Theme.card; border-width: 1px; border-color: Theme.edge; border-radius: 10px;
+            VerticalLayout {
+                padding: 14px; spacing: 9px;
+                Text { text: @tr("WSL 2 自动代理"); color: Theme.ink; font-size: 15px; font-weight: 650; }
+                Text { text: @tr("使用 Windows 的 HTTP 代理信息。修改会备份 .wslconfig，下次完全停止并重启 WSL 后生效。"); color: Theme.muted; wrap: word-wrap; font-size: 12px; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: LayoutAlignment.start;
+                    Button { text: @tr("查看当前配置"); enabled: !root.proxy-busy; clicked => { root.proxy-action(2); } }
+                    Button { text: @tr("开启自动代理"); enabled: !root.proxy-busy; clicked => { root.proxy-action(3); } }
+                    Button { text: @tr("关闭自动代理"); enabled: !root.proxy-busy; clicked => { root.proxy-action(4); } }
+                }
+            }
+        }
+
+        if root.proxy-notice != "" : Text { text: root.proxy-notice; color: Theme.ink; wrap: word-wrap; font-size: 13px; }
+        Rectangle { vertical-stretch: 1; }
+    }
+}

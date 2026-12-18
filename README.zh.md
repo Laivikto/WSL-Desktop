@@ -16,9 +16,9 @@ WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和
 
 | 模块 | 可以做什么 |
 | --- | --- |
-| 发行版 | 查看 WSL 版本、运行状态、注册目录和可读取的 VHDX 文件大小。启动、停止、重启，打开终端、Linux 文件或 VS Code 及兼容编辑器（Cursor、Windsurf、VSCodium、Antigravity）。 |
+| 发行版 | 查看 WSL 版本、运行状态、注册目录以及 VHDX 实际占用与逻辑上限。启动、停止、重启，打开终端、Linux 文件或已记忆的默认编辑器（VS Code、Cursor、Windsurf、VSCodium、Antigravity）。 |
 | 发行版目录 | 浏览 WSL 官方在线目录，选择安装位置，查看安装进度和任务结果。 |
-| 资源与磁盘 | 配置当前 Windows 账户下 WSL 2 实例共享的 CPU、内存、交换空间以及高级选项（`networkingMode`、`dnsTunneling`、`firewall`、`autoMemoryReclaim`、`sparseVhd`）。支持移动、扩容、VHDX 空间回收（`fstrim` + 稀疏压缩）、克隆及 WSL 1 搬迁。 |
+| 资源与磁盘 | 配置 `[wsl2]` 下的 CPU、内存、交换空间、网络/DNS/防火墙选项与 `[experimental]` 下的 `autoMemoryReclaim`、`sparseVhd`。支持移动、扩容、VHDX 空间回收（离线安全压缩与需确认的稀疏模式）、克隆及 WSL 1 搬迁。 |
 | 备份与还原 | 导出 TAR 或流式压缩的 TAR.GZ，从归档还原到新名称和新目录。 |
 | 任务中心 | 排队执行管理任务、查看结果、在受支持阶段取消操作，以及核对中断后可能已经生效的结果。 |
 | 网络与 SSH | 测试直连、系统代理或自定义代理，编辑 WSL 2 自动代理设置，查询和切换已安装的 Linux SSH 服务。 |

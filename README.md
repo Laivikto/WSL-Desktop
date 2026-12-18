@@ -16,9 +16,9 @@ If a distribution shows an unknown state, the app found its registration but cou
 
 | Area | What you can do |
 | --- | --- |
-| Distributions | Check WSL versions, running states, registered locations, and readable VHDX file sizes. Start, stop, or restart a distribution and open its terminal, Linux files, or VS Code / compatible editors (Cursor, Windsurf, VSCodium, Antigravity). |
+| Distributions | Check WSL versions, running states, registered locations, and actual/logical VHDX disk sizes. Start, stop, or restart a distribution and open its terminal, Linux files, or persisted default editor (VS Code, Cursor, Windsurf, VSCodium, Antigravity). |
 | Distribution catalog | Browse the official WSL catalog online, choose an install location, and track installation progress and results. |
-| Resources and storage | Configure CPU, memory, swap, and advanced WSL 2 options (`networkingMode`, `dnsTunneling`, `firewall`, `autoMemoryReclaim`, `sparseVhd`) shared under your Windows account. Move, resize, reclaim VHDX space (`fstrim` + sparse), clone distributions, and migrate a WSL 1 distribution to a new instance. |
+| Resources and storage | Configure CPU, memory, swap (`[wsl2]`), and advanced `.wslconfig` options across `[wsl2]` (`networkingMode`, `dnsTunneling`, `firewall`) and `[experimental]` (`autoMemoryReclaim`, `sparseVhd`). Move, resize, reclaim VHDX space (safe offline compaction or confirmed sparse mode), clone distributions, and migrate a WSL 1 distribution to a new instance. |
 | Backup and restore | Export TAR or streaming-compressed TAR.GZ archives. Restore an archive to a new distribution name and folder. |
 | Task Center | Queue management jobs, review results, cancel during supported stages, and verify outcomes after an interruption. |
 | Networking and SSH | Test direct connections and system or custom proxies, configure WSL 2 automatic proxy settings, and check, start, or stop an installed Linux SSH service. |

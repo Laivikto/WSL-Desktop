@@ -1,0 +1,395 @@
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { BrandBadge, QuietControl } from "../components.slint";
+import { DistroRow, Localized, Theme } from "../types.slint";
+
+export component InstancesPage inherits VerticalLayout {
+    spacing: 12px;
+
+    in property <[DistroRow]> distros;
+    in property <int> distro-count;
+    in property <bool> failed;
+    in property <bool> home-loading;
+    in property <string> message;
+    in property <string> home-notice;
+    in-out property <bool> home-error;
+    in-out property <Localized> home-notice-text;
+    in-out property <string> pending-stop;
+    in-out property <bool> pending-restart;
+    in-out property <string> file-panel-distro;
+    in-out property <string> file-panel-path;
+    in-out property <string> advanced-distro;
+    in-out property <string> default-user-input;
+    in-out property <string> unregister-confirm;
+    in-out property <bool> confirmation-mismatch;
+    in-out property <Localized> advanced-notice-text;
+    in property <string> advanced-notice;
+    in-out property <bool> unregister-armed;
+    in property <string> editor-label;
+
+    pure callback is-available(string) -> bool;
+    callback start(string);
+    callback stop(string);
+    callback restart(string);
+    callback terminal(string);
+    callback open-files-at(string, string);
+    callback open-editor(string);
+    callback probe-system(string);
+    callback make-default(string);
+    callback read-default-user(string);
+    callback save-default-user(string, string);
+    callback unregister-distro(string, string);
+
+    if root.home-notice != "" : HorizontalLayout {
+        Text {
+            text: root.home-notice; wrap: word-wrap; font-size: 13px;
+            color: root.home-error ? Theme.danger : Theme.ink; horizontal-stretch: 1;
+        }
+        Button {
+            text: "×";
+            clicked => {
+                root.home-notice-text = { zh: "", en: "", ja: "" };
+                root.home-error = false;
+            }
+        }
+    }
+    if root.failed || root.home-loading || (root.distros.length == 0 && root.home-notice == "") : Rectangle {
+        border-radius: 10px;
+        background: root.failed ? (Theme.dark ? #3a2028 : #fff1f1) : Theme.card-alt;
+        border-width: 1px;
+        border-color: root.failed ? (Theme.dark ? #6b2c38 : #ffd6d6) : Theme.edge;
+        HorizontalLayout {
+            padding: 12px; spacing: 10px;
+            Image {
+                source: root.failed ? @image-url("../../assets/ui-warn.svg") : @image-url("../../assets/ui-info.svg");
+                width: 18px; height: 18px; image-fit: contain;
+                colorize: root.failed ? Theme.danger : Theme.muted;
+            }
+            Text {
+                text: root.failed || root.home-loading ? root.message : root.distro-count == 0 ? @tr("暂无发行版") : @tr("没有匹配的发行版");
+                color: root.failed ? Theme.danger : Theme.muted;
+                wrap: word-wrap; font-size: 12px; vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+
+    if root.pending-stop != "" : Rectangle {
+        border-radius: 10px; border-width: 1px;
+        border-color: Theme.dark ? #6b5a2c : #ffe1a8;
+        background: Theme.dark ? #3a3220 : #fff8e6;
+        HorizontalLayout {
+            padding: 12px; spacing: 10px;
+            Text {
+                text: @tr("{}「{}」会结束其中运行的进程。", root.pending-restart ? @tr("重启") : @tr("停止"), root.pending-stop);
+                color: Theme.warn; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; font-size: 13px;
+            }
+            Button { text: @tr("取消"); clicked => { root.pending-stop = ""; root.pending-restart = false; } }
+            Button {
+                text: root.pending-restart ? @tr("确认重启") : @tr("确认停止");
+                primary: true;
+                enabled: root.is-available(root.pending-stop);
+                clicked => {
+                    if root.pending-restart { root.restart(root.pending-stop); } else { root.stop(root.pending-stop); }
+                    root.pending-stop = ""; root.pending-restart = false;
+                }
+            }
+        }
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+        viewport-width: self.width;
+        VerticalLayout {
+            width: parent.width;
+            padding-right: 6px;
+            spacing: 8px;
+
+            for row in root.distros : VerticalLayout {
+                spacing: 0;
+
+                Rectangle {
+                    min-height: row.storage-path == "" ? 72px : 92px;
+                    background: Theme.card;
+                    border-color: Theme.edge;
+                    border-width: 1px;
+                    border-radius: 9px;
+
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px;
+                        padding-top: 16px; padding-bottom: 16px; spacing: 9px;
+
+                        BrandBadge { mark: row.mark; tint: row.tint; os-id: row.os-id; }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 85px;
+                            alignment: center;
+                            spacing: 4px;
+                            Text {
+                                text: row.name; color: Theme.ink; font-size: 15px;
+                                font-weight: 700; overflow: elide;
+                            }
+                            Text {
+                                text: (row.running ? @tr("运行中") : row.state-known ? @tr("已停止") : @tr("状态未知")) + "  ·  " + row.badge
+                                    + (row.is-default ? @tr("  ·  默认") : "")
+                                    + (row.os-pretty != "" ? "  ·  " + row.os-pretty : "");
+                                color: row.running ? Theme.green : Theme.muted;
+                                font-size: 12px; overflow: elide;
+                            }
+                            if row.storage-path != "" : Text {
+                                text: row.storage-path + (row.disk-size == "" ? "" : "  ·  VHDX " + row.disk-size);
+                                color: Theme.muted; font-size: 11px; overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Button {
+                                    text: row.running ? @tr("停止") : @tr("启动");
+                                    min-width: 60px; height: 36px;
+                                    primary: row.state-known && !row.running;
+                                    enabled: row.state-known && root.is-available(row.name);
+                                    clicked => {
+                                        if row.running { root.pending-stop = row.name; root.pending-restart = false; }
+                                        else { root.start(row.name); }
+                                    }
+                                }
+                                Button {
+                                    text: @tr("文件"); min-width: 60px; height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => {
+                                        root.file-panel-distro = root.file-panel-distro == row.name ? "" : row.name;
+                                        root.file-panel-path = "/";
+                                    }
+                                }
+                                Button {
+                                    text: @tr("终端"); min-width: 60px; height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => { root.terminal(row.name); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Button {
+                                    text: root.editor-label != "" ? root.editor-label : @tr("编辑器");
+                                    height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => { root.open-editor(row.name); }
+                                }
+                                if !row.os-known : Button {
+                                    text: @tr("识别系统"); min-width: 78px; height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => { root.probe-system(row.name); }
+                                }
+                                if row.running : Button {
+                                    text: @tr("重启"); min-width: 60px; height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => { root.pending-stop = row.name; root.pending-restart = true; }
+                                }
+                                Button {
+                                    text: root.advanced-distro == row.name ? @tr("收起") : @tr("管理");
+                                    min-width: 60px; height: 36px;
+                                    enabled: root.is-available(row.name);
+                                    clicked => {
+                                        root.advanced-distro = root.advanced-distro == row.name ? "" : row.name;
+                                        root.unregister-confirm = "";
+                                        root.unregister-armed = false;
+                                        root.confirmation-mismatch = false;
+                                        root.advanced-notice-text = {zh: "", en: "", ja: ""};
+                                        root.default-user-input = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ----- Inline file browser panel -----
+                if root.file-panel-distro == row.name : Rectangle {
+                    background: Theme.card-alt;
+                    border-color: Theme.edge;
+                    border-width: 1px;
+                    border-radius: 12px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Image { source: @image-url("../../assets/ui-folder.svg"); width: 16px; height: 16px; image-fit: contain; colorize: Theme.accent; }
+                            Text {
+                                text: @tr("文件查看 · ") + row.name;
+                                color: Theme.ink; font-size: 13px; font-weight: 600;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            QuietControl {
+                                icon-source: @image-url("../../assets/nav-close.svg"); label: @tr("关闭文件面板");
+                                width: 26px; height: 26px;
+                                ink: Theme.muted; highlight: Theme.chip; accent: Theme.accent;
+                                clicked => { root.file-panel-distro = ""; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: @tr("路径"); color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                text <=> root.file-panel-path; enabled: root.is-available(row.name);
+                                placeholder-text: @tr("/home/user 或 /etc/nginx");
+                                accepted => { root.open-files-at(row.name, root.file-panel-path); }
+                            }
+                            Button {
+                                text: @tr("打开"); enabled: root.is-available(row.name);
+                                primary: true;
+                                height: 32px;
+                                clicked => { root.open-files-at(row.name, root.file-panel-path); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("快速跳转："); color: Theme.muted; font-size: 11px; vertical-alignment: center; }
+                            for p in ["/", "/home", "/root", "/etc", "/var", "/usr/share", "/tmp"] : Rectangle {
+                                width: 70px; height: 24px;
+                                border-radius: 6px;
+                                background: jump.has-hover ? Theme.accent-soft : Theme.chip;
+                                Text {
+                                    text: p;
+                                    color: jump.has-hover ? Theme.accent : Theme.muted;
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                jump := TouchArea {
+                                    enabled: root.is-available(row.name);
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.file-panel-path = p;
+                                        root.open-files-at(row.name, p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ----- Advanced management panel -----
+                if root.advanced-distro == row.name : Rectangle {
+                    background: Theme.card-alt;
+                    border-color: Theme.edge;
+                    border-width: 1px;
+                    border-radius: 12px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Image { source: @image-url("../../assets/ui-folder.svg"); width: 16px; height: 16px; image-fit: contain; colorize: Theme.accent; }
+                            Text {
+                                text: @tr("管理 · ") + row.name;
+                                color: Theme.ink; font-size: 13px; font-weight: 600;
+                                vertical-alignment: center; horizontal-stretch: 1;
+                            }
+                            Button {
+                                text: row.is-default ? @tr("已是默认发行版") : @tr("设为默认");
+                                height: 30px;
+                                enabled: root.is-available(row.name) && !row.is-default;
+                                clicked => { root.make-default(row.name); }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.edge; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: @tr("默认登录用户"); color: Theme.ink; font-size: 12px; vertical-alignment: center; }
+                            LineEdit {
+                                width: 150px; height: 30px;
+                                text <=> root.default-user-input;
+                                placeholder-text: @tr("例如 alice");
+                            }
+                            Button {
+                                text: @tr("读取"); height: 30px;
+                                enabled: root.is-available(row.name);
+                                clicked => { root.read-default-user(row.name); }
+                            }
+                            Button {
+                                text: @tr("保存"); height: 30px;
+                                enabled: root.is-available(row.name) && root.default-user-input != "";
+                                clicked => { root.save-default-user(row.name, root.default-user-input); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: @tr("写入 /etc/wsl.conf，重启发行版后生效");
+                                color: Theme.muted; font-size: 11px; vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.edge; }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: @tr("危险操作"); color: Theme.danger; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.unregister-armed : Button {
+                                text: @tr("取消"); height: 30px;
+                                clicked => { root.unregister-armed = false; root.unregister-confirm = ""; }
+                            }
+                            Button {
+                                text: root.unregister-armed ? @tr("确认注销") : @tr("注销发行版");
+                                height: 30px;
+                                enabled: root.is-available(row.name);
+                                clicked => {
+                                    if root.unregister-armed {
+                                        if root.unregister-confirm == row.name {
+                                            root.unregister-distro(row.name, root.unregister-confirm);
+                                            root.unregister-armed = false;
+                                            root.unregister-confirm = "";
+                                        } else {
+                                            root.confirmation-mismatch = true;
+                                        }
+                                    } else {
+                                        root.unregister-armed = true;
+                                        root.unregister-confirm = "";
+                                        root.confirmation-mismatch = false;
+                                        root.advanced-notice-text = {zh: "", en: "", ja: ""};
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.unregister-armed : Rectangle {
+                            background: Theme.dark ? #3a2028 : #fff1f1;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.dark ? #6b2c38 : #ffd6d6;
+                            VerticalLayout {
+                                padding: 10px; spacing: 8px;
+                                Text {
+                                    text: @tr("注销会永久删除「{}」及其全部 Linux 数据。请输入发行版名称确认：", row.name);
+                                    color: Theme.danger; font-size: 12px; wrap: word-wrap;
+                                }
+                                LineEdit {
+                                    height: 30px;
+                                    text <=> root.unregister-confirm;
+                                    placeholder-text: row.name;
+                                }
+                            }
+                        }
+
+                        if root.confirmation-mismatch || root.advanced-notice != "" : Text {
+                            text: root.confirmation-mismatch ? @tr("确认名称与发行版名称不一致，已取消注销。") : root.advanced-notice;
+                            color: Theme.ink; font-size: 12px; wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -192,8 +192,11 @@ msgstr "ディスク · 移動や拡張の前にバックアップしてくだ�
 msgid "查看磁盘"
 msgstr "ディスクを確認"
 
-msgid "用 VS Code 打开"
-msgstr "VS Code で開く"
+msgid "用 {} 打开"
+msgstr "{} で開く"
+
+msgid "用默认编辑器打开"
+msgstr "既定のエディターで開く"
 
 msgid "新的磁盘目录，例如 D:\\WSL\\Ubuntu"
 msgstr "新しいディスクフォルダー、例：D:\\WSL\\Ubuntu"
@@ -570,14 +573,38 @@ msgstr "変更しない"
 msgid "恢复默认"
 msgstr "既定値に戻す"
 
-msgid "回收空间"
-msgstr "領域を解放"
+msgid "离线安全压缩"
+msgstr "オフライン圧縮"
 
-msgid "排队回收空间"
-msgstr "領域解放を予約"
+msgid "排队离线压缩"
+msgstr "オフライン圧縮を予約"
 
-msgid "空间回收会先在实例内执行 fstrim，再停止实例并启用稀疏 VHDX 压缩释放空闲块。"
-msgstr "領域解放では、インスタンス内で fstrim を実行後、停止してスパース VHDX による圧縮を行います。"
+msgid "启用稀疏并回收"
+msgstr "スパース化と解放"
+
+msgid "排队稀疏回收"
+msgstr "スパース解放を予約"
+
+msgid "加入压缩队列"
+msgstr "圧縮キューに追加"
+
+msgid "确认离线压缩"
+msgstr "オフライン圧縮を実行"
+
+msgid "加入稀疏回收队列"
+msgstr "スパース解放キューに追加"
+
+msgid "确认启用稀疏并回收"
+msgstr "スパース化と解放を実行"
+
+msgid "确认对「{}」执行离线安全压缩？将执行 fstrim 并停止该实例以压缩 VHDX（非稀疏盘可能弹出管理员权限确认，不使用 --allow-unsafe）。"
+msgstr "「{}」のオフライン圧縮を実行しますか？内部で fstrim を実行し、停止後に VHDX を圧縮します（非スパースディスクでは管理者承認を求める場合があります。--allow-unsafe は使用しません）。"
+
+msgid "警告：启用稀疏 VHDX 会使用 --allow-unsafe，操作期间还会停止「{}」并结束运行中进程。强烈建议先备份，再继续。"
+msgstr "警告：スパース VHDX の有効化には --allow-unsafe が使用され、「{}」が停止（実行中プロセス終了）します。先にバックアップしてから続行してください。"
+
+msgid "磁盘空间回收：离线安全压缩会执行 fstrim 并停止实例后离线压缩 VHDX；稀疏模式会启用 --set-sparse（微软标记为高风险选项）。"
+msgstr "領域解放：オフライン圧縮は fstrim と停止後のオフライン VHDX 圧縮を行います。スパースモードは --set-sparse（Microsoft が非安全指定）を有効にします。"
 
 msgid "WSL 环境诊断"
 msgstr "WSL 環境診断"
