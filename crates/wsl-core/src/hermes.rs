@@ -39,7 +39,7 @@ trap 'rm -f -- "$script"' EXIT
 # Inherit WSL autoProxy unless an explicit endpoint overrides it.
 if [ -n "${WSLD_HERMES_PROXY:-}" ]; then
     case "$WSLD_HERMES_PROXY" in
-        socks5://*) export all_proxy="$WSLD_HERMES_PROXY" ALL_PROXY="$WSLD_HERMES_PROXY" ;;
+        socks5://*|socks5h://*) export all_proxy="$WSLD_HERMES_PROXY" ALL_PROXY="$WSLD_HERMES_PROXY" ;;
         *) unset all_proxy ALL_PROXY ;;
     esac
     export https_proxy="$WSLD_HERMES_PROXY" HTTPS_PROXY="$WSLD_HERMES_PROXY"
@@ -165,8 +165,7 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
     let mut detail = tail.lock().map(|kept| String::from_utf8_lossy(&kept).trim().to_owned()).unwrap_or_default();
     if let Some((address, _)) = proxy {
         detail = detail.replace(address, "[proxy]");
-        let host = address.split_once("://").map_or("", |(_, host)| host);
-        if host.starts_with("127.") || host.starts_with("[::1]:") || host.to_ascii_lowercase().starts_with("localhost:") {
+        if is_loopback_proxy(address) {
             detail.push_str("\nWSL 2 NAT 模式下，回环地址指向 Linux。请核对代理是否可从 WSL 访问，或使用镜像网络。");
         }
     }
@@ -175,6 +174,19 @@ pub fn install(task: &TaskReporter<'_>, proxy: Option<(&str, &str)>) -> Result<S
     }
     let version = version(&name)?.ok_or("安装程序已退出，但尚未找到 Hermes 启动器。")?;
     Ok(format!("Hermes 已安装 · {version}"))
+}
+
+fn is_loopback_proxy(address: &str) -> bool {
+    let authority = address.trim().split_once("://").map_or(address.trim(), |(_, rest)| rest);
+    let authority = authority.split('/').next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "::1" || lower == "0.0.0.0" || lower.starts_with("127.")
 }
 
 pub fn terminal() -> Result<(), String> { act(&target()?, Action::OpenTerminal) }
@@ -203,10 +215,16 @@ pub fn dashboard(port: u16) -> Result<(crate::ManagedChild, std::sync::mpsc::Rec
 fn dashboard_error(mut pipe: impl Read) -> String {
     let mut kept = Vec::new();
     let mut buffer = [0; 4096];
-    while let Ok(size) = pipe.read(&mut buffer) {
-        if size == 0 { break; }
-        kept.extend_from_slice(&buffer[..size]);
-        if kept.len() > 8192 { let drop = kept.len() - 8192; kept.drain(..drop); }
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) => {
+                kept.extend_from_slice(&buffer[..size]);
+                if kept.len() > 8192 { let drop = kept.len() - 8192; kept.drain(..drop); }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
     String::from_utf8_lossy(&kept).trim().to_owned()
 }
@@ -221,5 +239,14 @@ mod tests {
         assert_eq!(parse_version("\nHermes Agent 1.0\n").unwrap().as_deref(), Some("Hermes Agent 1.0"));
         assert!(parse_version(" \n").is_err());
         assert_eq!(guest(DISTRO, LAUNCHER)[1], "Hermes-Agent");
+    }
+
+    #[test]
+    fn detects_loopback_proxies_and_exports_socks5h_all_proxy() {
+        assert!(INSTALL.contains("socks5://*|socks5h://*)"));
+        for address in ["http://localhost", "http://LOCALHOST:7890", "http://[::1]", "http://[::1]:7890", "socks5h://127.0.0.1:1080"] {
+            assert!(is_loopback_proxy(address), "{address}");
+        }
+        assert!(!is_loopback_proxy("http://192.168.1.2:7890"));
     }
 }

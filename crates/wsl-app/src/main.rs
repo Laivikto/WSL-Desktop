@@ -50,8 +50,16 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let ui = Dashboard::new()?;
-    ui.on_size_preview(|input| wsl_core::resource_mib(&input)
-        .map(|mb| format!("{mb} MB").into()).unwrap_or_default());
+    ui.on_size_preview(|input| {
+        let trimmed = input.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            "default".into()
+        } else {
+            wsl_core::resource_mib(trimmed)
+                .map(|mb| format!("{mb} MB").into())
+                .unwrap_or_default()
+        }
+    });
     ui.on_same_name(|left, right| left.eq_ignore_ascii_case(&right));
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     let (data, temporary_data) = writable_data_dir();
@@ -127,17 +135,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let refresh_ui = ui.as_weak();
     let refresh_rows = Arc::clone(&current);
 
+    let dashboard_session = Arc::new(Mutex::new(None));
     let worker_log = data.clone();
+    let shutdown_session = Arc::clone(&dashboard_session);
     let run = Rc::new(move |action: Option<(String, Action)>, automatic: bool| {
         let Some(window) = refresh_ui.upgrade() else { return };
-        if matches!(action, Some((_, Action::Shutdown))) && (window.get_light_busy()
+        let is_shutdown = matches!(action, Some((_, Action::Shutdown)));
+        if is_shutdown && (window.get_busy() || window.get_light_busy()
             || window.get_hermes_busy() || window.get_queued_tasks().row_count() != 0) { return; }
         if window.get_busy() {
             if action.is_none() && !automatic { window.set_refresh_pending(true); }
             let Some((name, Action::OpenTerminal | Action::Start | Action::Stop | Action::Restart)) = action.as_ref() else { return };
             if !can_run_light(&window, name) { return; }
-            window.set_light_busy(true);
         }
+        window.set_light_busy(true);
         window.set_busy(true);
         if !automatic {
             window.set_home_loading(true);
@@ -152,12 +163,16 @@ fn main() -> Result<(), slint::PlatformError> {
         let log = worker_log.clone();
         let reply = refresh_ui.clone();
         let rows = Arc::clone(&refresh_rows);
+        let session = Arc::clone(&shutdown_session);
         std::thread::spawn(move || {
             let verify_state = match &action {
                 Some((name, Action::Start)) => Some((name.clone(), true)),
                 Some((name, Action::Stop)) => Some((name.clone(), false)),
                 _ => None,
             };
+            if is_shutdown {
+                let _ = hermes_dashboard::stop(&session);
+            }
             let action_error = action.and_then(|(name, action)| {
                 wsl_core::act(&name, action).err()
             });
@@ -165,7 +180,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let action_error = action_error.or_else(|| {
                 let (name, expected) = verify_state?;
                 let state = result.as_ref().ok()
-                    .and_then(|list| list.iter().find(|row| row.name == name))
+                    .and_then(|list| list.iter().find(|row| row.name.eq_ignore_ascii_case(&name)))
                     .and_then(|row| row.running);
                 if state == Some(expected) { return None; }
                 let target = if expected { "启动" } else { "停止" };
@@ -194,6 +209,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(window) = reply.upgrade() else { return };
                 apply_refresh_result(&window, &rows, result, action_error, fallback);
+                if is_shutdown { window.set_panel_port("".into()); }
                 window.invoke_queue_wakeup();
             });
         });
@@ -423,7 +439,7 @@ fn main() -> Result<(), slint::PlatformError> {
             window.set_catalog_message_text(Feedback::key("catalog.installing", &[("name", &name)]).into());
         }
         std::thread::spawn(move || {
-            let tracked = task_description(kind, name.as_str(), first.as_str(), second.as_str());
+            let tracked = task_description_in(0, kind, name.as_str(), first.as_str(), second.as_str());
             let started = tracked.map(|(title, subject)| journal::Journal::begin_dispatch(&folder, &title, &subject,
                 task_context(kind, name.as_str(), first.as_str(), second.as_str()), dispatch_id.as_deref())).transpose();
             let (record, problem) = match started {
@@ -512,7 +528,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 if is_hermes_install { window.set_hermes_message_text(message.clone().into()); }
                 let mut summary = message;
                 if let Some(error) = journal_error {
-                    for text in &mut summary.0 { text.push_str(&format!("\n{error}")); }
+                    for (lang, text) in summary.0.iter_mut().enumerate() {
+                        text.push('\n');
+                        text.push_str(&i18n::render_notice(lang as u8, &error));
+                    }
                 }
                 window.set_management_message_text(summary.into());
                 if !window.get_busy() { window.invoke_queue_wakeup(); }
@@ -615,17 +634,16 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     let hermes_ui = ui.as_weak();
     let hermes_rows = Arc::clone(&current);
-    let dashboard_session = Arc::new(Mutex::new(None));
     let monitored_panel = Arc::clone(&dashboard_session);
     ui.on_hermes_action(move |action| {
         let Some(window) = hermes_ui.upgrade() else { return };
         if window.get_hermes_busy() || !can_run_light(&window, wsl_core::hermes::DISTRO) { return; }
         let stopped = was_stopped(&hermes_rows.lock().unwrap(), wsl_core::hermes::DISTRO);
         window.set_hermes_busy(true);
-        window.set_hermes_message_text(if action == 0 {
-            Feedback::key("hermes.checking", &[])
-        } else {
-            Feedback::key("hermes.starting_panel", &[])
+        window.set_hermes_message_text(match action {
+            0 => Feedback::key("hermes.checking", &[]),
+            2 => Feedback::key("hermes.stopping_panel", &[]),
+            _ => Feedback::key("hermes.starting_panel", &[]),
         }.into());
         let reply = hermes_ui.clone();
         let session = Arc::clone(&dashboard_session);
@@ -849,10 +867,78 @@ fn main() -> Result<(), slint::PlatformError> {
         window.set_dark(dark);
         window.set_theme_mode(normalised.into());
         apply_dark_titlebar(&window, dark);
-        if let Err(error) = fs::write(&set_theme_prefs, format!("theme = {normalised}\n")) {
+        if let Err(error) = write_text_atomic(&set_theme_prefs, &format!("theme = {normalised}\n")) {
             window.set_failed(true);
             window.set_message_text(Feedback::key("theme.save_failed", &[("error", &error.to_string())]).into());
         }
+    });
+
+    let read_adv_ui = ui.as_weak();
+    ui.on_read_wsl2_advanced(move || {
+        let Some(window) = read_adv_ui.upgrade() else { return };
+        if !can_run_light(&window, "") {
+            window.set_light_notice_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
+            return;
+        }
+        window.set_light_busy(true);
+        window.set_busy(true);
+        window.set_light_notice_text(Feedback::key("manage.working", &[]).into());
+        let reply = read_adv_ui.clone();
+        std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let task = TaskReporter { cancelled: &cancel, report: &|_| {}, scratch: &|_, _| Ok(()) };
+            let parsed = wsl_core::read_wsl2_config();
+            let notice = wsl_core::manage(Management::ReadWsl2Advanced, &task);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = reply.upgrade() else { return };
+                if let Ok(cfg) = &parsed {
+                    let (net, dns, fw, reclaim, sparse) = wsl2_config_indices(cfg);
+                    window.set_wsl2_networking_index(net);
+                    window.set_wsl2_dns_index(dns);
+                    window.set_wsl2_firewall_index(fw);
+                    window.set_wsl2_reclaim_index(reclaim);
+                    window.set_wsl2_sparse_index(sparse);
+                }
+                let text = notice.unwrap_or_else(|error| error);
+                window.set_light_notice_text(Feedback::raw(&text).into());
+                finish_light(&window, false);
+            });
+        });
+    });
+
+    let save_adv_ui = ui.as_weak();
+    ui.on_save_wsl2_advanced(move |net, dns, fw, reclaim, sparse| {
+        let Some(window) = save_adv_ui.upgrade() else { return };
+        if !can_run_light(&window, "") {
+            window.set_light_notice_text(Feedback::raw("已有任务正在运行，请完成后重试。").into());
+            return;
+        }
+        window.set_light_busy(true);
+        window.set_busy(true);
+        window.set_light_notice_text(Feedback::key("manage.working", &[]).into());
+        let reply = save_adv_ui.clone();
+        std::thread::spawn(move || {
+            let [networking_mode, dns_tunneling, firewall, auto_memory_reclaim, sparse_vhd] =
+                wsl2_advanced_from_indices(net, dns, fw, reclaim, sparse);
+            let cancel = AtomicBool::new(false);
+            let task = TaskReporter { cancelled: &cancel, report: &|_| {}, scratch: &|_, _| Ok(()) };
+            let result = wsl_core::manage(
+                Management::Wsl2Advanced {
+                    networking_mode,
+                    dns_tunneling,
+                    firewall,
+                    auto_memory_reclaim,
+                    sparse_vhd,
+                },
+                &task,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(window) = reply.upgrade() else { return };
+                let text = result.unwrap_or_else(|error| error);
+                window.set_light_notice_text(Feedback::raw(&text).into());
+                finish_light(&window, false);
+            });
+        });
     });
 
     // ---- MCP client configuration ----
@@ -1215,7 +1301,7 @@ fn apply_refresh_result(
     let current = rows.lock().unwrap();
     let pending_stop = window.get_pending_stop();
     if !pending_stop.is_empty()
-        && !current.iter().any(|row| row.name == pending_stop.as_str() && row.running == Some(true))
+        && !current.iter().any(|row| row.name.eq_ignore_ascii_case(pending_stop.as_str()) && row.running == Some(true))
     {
         window.set_pending_stop("".into());
     }
@@ -1336,7 +1422,11 @@ fn task_status<T>(result: &Result<T, String>) -> &'static str {
 }
 
 fn task_description(kind: i32, name: &str, first: &str, second: &str) -> Option<(String, String)> {
-    let title = |id: &str| i18n::t(id, &[]);
+    task_description_in(i18n::language_index(), kind, name, first, second)
+}
+
+fn task_description_in(language: u8, kind: i32, name: &str, first: &str, second: &str) -> Option<(String, String)> {
+    let title = |id: &str| i18n::render(language, id, &[]);
     Some(match kind {
         3 => (title("kind.move"), format!("{name} → {first}")),
         4 => (title("kind.resize"), format!("{name} → {first}{}", if first.trim().ends_with(|c: char| c.is_ascii_digit()) { " GiB" } else { "" })),
@@ -1347,10 +1437,11 @@ fn task_description(kind: i32, name: &str, first: &str, second: &str) -> Option<
         12 => (title("kind.migrate"), format!("{name} → {first} · {second}")),
         13 if first.trim().is_empty() => (
             title("kind.install"),
-            format!("{name} · {}", i18n::t("task.default_location", &[])),
+            format!("{name} · {}", i18n::render(language, "task.default_location", &[])),
         ),
         13 => (title("kind.install"), format!("{name} → {first}")),
         14 => (title("kind.hermes_install"), wsl_core::hermes::DISTRO.into()),
+        16 => (title("kind.compact"), name.to_owned()),
         _ => return None,
     })
 }
@@ -1393,6 +1484,7 @@ fn task_context(kind: i32, name: &str, first: &str, second: &str) -> serde_json:
         11 | 12 => (first, second, true),
         13 => (name, first, true),
         14 => (wsl_core::hermes::DISTRO, "", true),
+        16 => (name, "", false),
         _ => ("", "", false),
     };
     serde_json::json!({"instance": instance, "target": target, "directory": directory})
@@ -1412,7 +1504,7 @@ fn update_task_view(folder: &Path, reply: slint::Weak<Dashboard>) {
                         i18n::notice(entry["scratch_notice"].as_str().unwrap_or_default())
                     };
                     TaskRow {
-                        id: field("id"), title: i18n::task_title(field("name").as_str()).into(), subject: field("subject"),
+                        id: field("id"), title: i18n::task_title(field("name").as_str()).into(), subject: i18n::task_subject(field("subject").as_str()).into(),
                         status: field("status"), detail: i18n::notice(field("message").as_str()).into(), scratch: scratch.into(),
                         can_check: !entry["context"].is_null(),
                     }                }).collect();
@@ -1478,6 +1570,7 @@ fn run_management(kind: i32, name: &str, first: &str, second: &str, third: &str,
         15 => Management::VsCodeAt { distro: name, executable: first },
         11 => Management::Clone { source: name, name: first, destination: second },
         12 => Management::MigrateWsl1 { source: name, name: first, destination: second },
+        16 => Management::Compact { distro: name },
         _ => return Err("不能识别此管理操作。".into()),
     };
     wsl_core::manage(operation, task)
@@ -1515,6 +1608,64 @@ fn apply_language(ui: &Dashboard, index: i32) -> Result<&'static str, String> {
     i18n::set_language(index);
     ui.set_language_index(index);
     Ok(code)
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn wsl2_config_indices(cfg: &wsl_core::Wsl2Config) -> (i32, i32, i32, i32, i32) {
+    let bool_index = |val: Option<&str>| match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("true") => 2,
+        Some("false") => 3,
+        _ => 0,
+    };
+    let net = match cfg.networking_mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("nat") => 2,
+        Some("mirrored") => 3,
+        _ => 0,
+    };
+    let reclaim = match cfg.auto_memory_reclaim.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("disabled") => 2,
+        Some("gradual") => 3,
+        Some("dropcache") => 4,
+        _ => 0,
+    };
+    (
+        net,
+        bool_index(cfg.dns_tunneling.as_deref()),
+        bool_index(cfg.firewall.as_deref()),
+        reclaim,
+        bool_index(cfg.sparse_vhd.as_deref()),
+    )
+}
+
+fn wsl2_advanced_from_indices(net: i32, dns: i32, fw: i32, reclaim: i32, sparse: i32) -> [&'static str; 5] {
+    let bool_val = |index: i32| match index {
+        1 => "default",
+        2 => "true",
+        3 => "false",
+        _ => "",
+    };
+    let net_val = match net {
+        1 => "default",
+        2 => "nat",
+        3 => "mirrored",
+        _ => "",
+    };
+    let reclaim_val = match reclaim {
+        1 => "default",
+        2 => "disabled",
+        3 => "gradual",
+        4 => "dropcache",
+        _ => "",
+    };
+    [net_val, bool_val(dns), bool_val(fw), reclaim_val, bool_val(sparse)]
 }
 
 fn save_language(path: &Path, code: &str) -> std::io::Result<()> {
@@ -1591,7 +1742,7 @@ fn show_rows(ui: &Dashboard, all: &[Distribution]) {
     let lookup = |name: &str| -> Option<(String, String)> {
         for i in 0..systems.row_count() {
             let row = systems.row_data(i)?;
-            if row.name.as_str() == name {
+            if row.name.as_str().eq_ignore_ascii_case(name) {
                 return Some((row.id.to_string(), row.pretty.to_string()));
             }
         }
@@ -1899,6 +2050,25 @@ mod tests {
         assert!(!job.references("Copy"));
         job.kind = 14;
         assert!(job.references("Hermes-Agent"));
+        job.kind = 16;
+        job.name = "Debian".into();
+        assert!(job.references("debian"));
+    }
+
+    #[test]
+    fn wsl2_index_mapping_round_trips() {
+        let cfg = wsl_core::Wsl2Config {
+            networking_mode: Some("Mirrored".into()),
+            dns_tunneling: Some("true".into()),
+            firewall: Some("false".into()),
+            auto_memory_reclaim: Some("gradual".into()),
+            sparse_vhd: Some("true".into()),
+            ..Default::default()
+        };
+        let (net, dns, fw, reclaim, sparse) = wsl2_config_indices(&cfg);
+        assert_eq!((net, dns, fw, reclaim, sparse), (3, 2, 3, 3, 2));
+        assert_eq!(wsl2_advanced_from_indices(net, dns, fw, reclaim, sparse), ["mirrored", "true", "false", "gradual", "true"]);
+        assert_eq!(wsl2_advanced_from_indices(0, 1, 0, 4, 3), ["", "default", "", "dropcache", "false"]);
     }
 
     #[test]

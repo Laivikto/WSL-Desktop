@@ -6,7 +6,10 @@ pub use managed_child::ManagedChild;
 mod archive;
 pub mod hermes;
 pub use archive::{TaskProgress, TaskReporter};
-pub use management::{manage, resource_mib, Management};
+pub use management::{
+    disk_snapshot, manage, read_wsl2_config, resource_mib, DiskSnapshot, Management, RootUsage,
+    Wsl2Config,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Distribution {
@@ -622,7 +625,7 @@ pub fn distributions() -> Result<Vec<Distribution>, String> {
             default: if verbose.is_empty() { entry.is_some_and(|row| row.default) } else { default },
             base_path,
             vhdx_bytes,
-            running: running.as_ref().map(|list| names(list).any(|line| line == name)),
+            running: running.as_ref().map(|list| names(list).any(|line| line.eq_ignore_ascii_case(name))),
         }
     }).collect())
 }
@@ -697,7 +700,7 @@ pub fn set_default_user(name: &str, user: &str) -> Result<(), String> {
         return Err("用户名只能包含字母、数字、下划线、连字符和点。".into());
     }
     let verify = run_wsl(&["--distribution", name, "--user", "root", "--exec", "/bin/sh", "-c",
-        "id -u -- \"$1\"", "sh", user])?;
+        "id -u -- \"$1\" 2>/dev/null || true", "sh", user])?;
     if verify.trim().is_empty() { return Err(format!("发行版中不存在用户「{user}」。")); }
 
     let script = r#"conf=/etc/wsl.conf
@@ -707,8 +710,10 @@ if [ ! -f "$conf" ]; then
   exit 0
 fi
 cp "$conf" "$conf.wsl-desktop.bak"
-awk -v u="$user" '
+bom=$(printf '\357\273\277')
+awk -v u="$user" -v bom="$bom" '
 BEGIN { inuser = 0; done = 0 }
+NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
 { sub(/\r$/, "") }
 tolower($0) ~ /^[[:space:]]*\[[[:space:]]*user[[:space:]]*\][[:space:]]*([#;].*)?$/ { inuser = 1; print; if (!done) { print "default=" u; done = 1 } next }
 /^[[:space:]]*\[/ { inuser = 0 }
@@ -727,7 +732,7 @@ END { if (!done) { print ""; print "[user]"; print "default=" u } }
 
 fn parse_wsl_conf_user(text: &str) -> Option<String> {
     let mut in_user = false;
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if let Some(header) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
             in_user = header.0.trim().eq_ignore_ascii_case("user");
@@ -780,13 +785,13 @@ pub fn act(name: &str, action: Action) -> Result<(), String> {
         Action::Stop => { run_wsl(&["--terminate", name])?; }
         Action::Shutdown => unreachable!(),
         Action::Restart => {
-            let current = distributions()?.into_iter().find(|row| row.name == name)
+            let current = distributions()?.into_iter().find(|row| row.name.eq_ignore_ascii_case(name))
                 .ok_or("未找到发行版。")?;
             if current.running == Some(true) {
-                run_wsl(&["--terminate", name])?;
+                run_wsl(&["--terminate", &current.name])?;
                 let until = Instant::now() + Duration::from_secs(15);
                 loop {
-                    if distributions()?.iter().any(|row| row.name == name && row.running == Some(false)) {
+                    if distributions()?.iter().any(|row| row.name.eq_ignore_ascii_case(name) && row.running == Some(false)) {
                         break;
                     }
                     if Instant::now() >= until { return Err("发行版尚未确认停止，已取消重启。".into()); }
@@ -795,7 +800,7 @@ pub fn act(name: &str, action: Action) -> Result<(), String> {
             } else if current.running.is_none() {
                 return Err("无法读取发行版状态，请刷新后重试。".into());
             }
-            run_wsl(&["--distribution", name, "--exec", "/bin/true"])?;
+            run_wsl(&["--distribution", &current.name, "--exec", "/bin/true"])?;
         }
         Action::OpenTerminal => {
             #[cfg(windows)]
@@ -979,6 +984,7 @@ mod tests {
         // Quoted and commented values are tolerated.
         let quoted = "[user]\ndefault = \"alice\" # primary\n";
         assert_eq!(parse_wsl_conf_user(quoted).as_deref(), Some("alice"));
+        assert_eq!(parse_wsl_conf_user("\u{feff}[user]\r\ndefault=bob\r\n").as_deref(), Some("bob"));
         assert_eq!(parse_wsl_conf_user("").as_deref(), None);
     }
 

@@ -86,6 +86,11 @@ fn rc_beside(linker: &std::path::Path) -> Option<String> {
 }
 
 fn scan_msvc_toolchains() -> Option<String> {
+    if let Some(install) = vswhere_install_path() {
+        if let Some(found) = rc_in_msvc_root(&install.join("VC/Tools/MSVC")) {
+            return Some(found);
+        }
+    }
     let roots = [
         env::var_os("ProgramFiles(x86)").map(PathBuf::from).map(|path| path.join("Microsoft Visual Studio")),
         env::var_os("ProgramFiles").map(PathBuf::from).map(|path| path.join("Microsoft Visual Studio")),
@@ -96,13 +101,8 @@ fn scan_msvc_toolchains() -> Option<String> {
         for year in years.flatten() {
             let Ok(editions) = std::fs::read_dir(year.path()) else { continue };
             for edition in editions.flatten() {
-                let msvc = edition.path().join("VC/Tools/MSVC");
-                let Ok(versions) = std::fs::read_dir(&msvc) else { continue };
-                for version in versions.flatten() {
-                    for host in ["Hostx64/x64", "Hostx64/x86", "Hostx86/x64", "Hostx86/x86"] {
-                        let candidate = version.path().join("bin").join(host).join("rc.exe");
-                        if candidate.is_file() { return Some(candidate.to_string_lossy().into_owned()); }
-                    }
+                if let Some(found) = rc_in_msvc_root(&edition.path().join("VC/Tools/MSVC")) {
+                    return Some(found);
                 }
             }
         }
@@ -110,13 +110,52 @@ fn scan_msvc_toolchains() -> Option<String> {
     None
 }
 
+fn vswhere_install_path() -> Option<PathBuf> {
+    let base = env::var_os("ProgramFiles(x86)").or_else(|| env::var_os("ProgramFiles"))?;
+    let vswhere = PathBuf::from(base).join("Microsoft Visual Studio/Installer/vswhere.exe");
+    if !vswhere.is_file() { return None; }
+    let output = Command::new(vswhere)
+        .args(["-latest", "-products", "*", "-property", "installationPath"])
+        .output()
+        .ok()?;
+    if !output.status.success() { return None; }
+    let path = String::from_utf8_lossy(&output.stdout).lines().next()?.trim().to_owned();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn rc_in_msvc_root(msvc: &std::path::Path) -> Option<String> {
+    let versions = std::fs::read_dir(msvc).ok()?;
+    for version in versions.flatten() {
+        for host in ["Hostx64/x64", "Hostx64/x86", "Hostx86/x64", "Hostx86/x86"] {
+            let candidate = version.path().join("bin").join(host).join("rc.exe");
+            if candidate.is_file() { return Some(candidate.to_string_lossy().into_owned()); }
+        }
+    }
+    None
+}
+
 fn scan_windows_sdk() -> Option<String> {
-    let roots = [
-        env::var_os("ProgramFiles(x86)").map(PathBuf::from),
-        env::var_os("ProgramFiles").map(PathBuf::from),
-    ];
-    for root in roots.into_iter().flatten() {
-        let sdk = root.join("Windows Kits/10/bin");
+    let mut sdk_bins = Vec::new();
+    let mut push_bin = |path: PathBuf| {
+        if !sdk_bins.contains(&path) { sdk_bins.push(path); }
+    };
+    if let Some(dir) = env::var_os("WindowsSdkDir").filter(|v| !v.is_empty()) {
+        push_bin(PathBuf::from(dir).join("bin"));
+    }
+    for key in [
+        r"HKLM\SOFTWARE\Microsoft\Windows Kits\Installed Roots",
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots",
+    ] {
+        if let Some(root) = registry_kits_root(key) {
+            push_bin(root.join("bin"));
+        }
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(root) = env::var_os(var) {
+            push_bin(PathBuf::from(root).join("Windows Kits/10/bin"));
+        }
+    }
+    for sdk in sdk_bins {
         let Ok(versions) = std::fs::read_dir(&sdk) else { continue };
         let mut candidates: Vec<PathBuf> = versions.flatten().map(|entry| entry.path()).collect();
         candidates.sort_by_cached_key(|path| {
@@ -136,6 +175,20 @@ fn scan_windows_sdk() -> Option<String> {
         }
     }
     None
+}
+
+fn registry_kits_root(key: &str) -> Option<PathBuf> {
+    let system_root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let reg = PathBuf::from(system_root).join("System32/reg.exe");
+    let output = Command::new(reg).args(["query", key, "/v", "KitsRoot10"]).output().ok()?;
+    if !output.status.success() { return None; }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().find_map(|line| {
+        let (_, rest) = line.split_once("KitsRoot10")?;
+        let (_, value) = rest.split_once("REG_SZ")?;
+        let path = value.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    })
 }
 
 fn which(program: &str) -> Option<PathBuf> {

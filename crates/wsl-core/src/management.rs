@@ -1,12 +1,62 @@
 use super::{distributions, run_wsl, run_wsl_for, valid_catalog_id, Distribution};
 use crate::archive::{self, TaskReporter};
-use std::{fs, io::{Read, Seek, Write}, path::{Path, PathBuf}, process::Command, time::Duration};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wsl2Config {
+    pub path: String,
+    pub exists: bool,
+    pub processors: Option<String>,
+    pub memory: Option<String>,
+    pub swap: Option<String>,
+    pub auto_proxy: Option<String>,
+    pub networking_mode: Option<String>,
+    pub dns_tunneling: Option<String>,
+    pub firewall: Option<String>,
+    pub auto_memory_reclaim: Option<String>,
+    pub sparse_vhd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootUsage {
+    pub total_kib: u64,
+    pub used_kib: u64,
+    pub available_kib: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSnapshot {
+    pub name: String,
+    pub version: Option<u8>,
+    pub running: Option<bool>,
+    pub storage_path: String,
+    pub vhdx_bytes: Option<u64>,
+    pub root_usage: Result<Option<RootUsage>, String>,
+}
 
 pub enum Management<'a> {
     Resources { cpu: &'a str, memory: &'a str, swap: &'a str },
     ReadResources,
+    ReadWsl2Advanced,
+    Wsl2Advanced {
+        networking_mode: &'a str,
+        dns_tunneling: &'a str,
+        firewall: &'a str,
+        auto_memory_reclaim: &'a str,
+        sparse_vhd: &'a str,
+    },
     WslAutoProxy(Option<bool>),
     DiskInfo { distro: &'a str },
+    Compact { distro: &'a str },
     Move { distro: &'a str, destination: &'a str },
     Resize { distro: &'a str, size: &'a str },
     Backup { distro: &'a str, archive: &'a str, level: &'a str },
@@ -35,6 +85,43 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
                 else { format!("{}\n{}", path.display(), values.join("\n")) }
             })
         }
+        Management::ReadWsl2Advanced => {
+            let config = read_wsl2_config()?;
+            let items = [
+                ("networkingMode", config.networking_mode),
+                ("dnsTunneling", config.dns_tunneling),
+                ("firewall", config.firewall),
+                ("autoMemoryReclaim", config.auto_memory_reclaim),
+                ("sparseVhd", config.sparse_vhd),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|v| format!("{key}={v}")))
+            .collect::<Vec<_>>();
+            Ok(if items.is_empty() {
+                format!("{} · 当前未配置额外 WSL 2 高级选项。", config.path)
+            } else {
+                format!("{}\n{}", config.path, items.join("\n"))
+            })
+        }
+        Management::Wsl2Advanced {
+            networking_mode,
+            dns_tunneling,
+            firewall,
+            auto_memory_reclaim,
+            sparse_vhd,
+        } => {
+            let values = advanced_wsl2_values(
+                networking_mode,
+                dns_tunneling,
+                firewall,
+                auto_memory_reclaim,
+                sparse_vhd,
+            )?;
+            let path = global_config()?;
+            let current = read_config(&path)?;
+            let updated = update_wsl2(&current, &values)?;
+            save_wsl2(&path, &current, &updated, "WSL 2 高级配置")
+        }
         Management::WslAutoProxy(value) => {
             let path = global_config()?;
             let current = read_config(&path)?;
@@ -56,20 +143,20 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             save_wsl2(&path, &current, &updated, "资源设置")
         }
         Management::DiskInfo { distro } => {
-            let row = instance(distro)?;
-            let disk = storage(&row.name)?;
-            let file = disk.join("ext4.vhdx");
-            let size = fs::metadata(&file).map(|m| format!("{:.2} GiB", m.len() as f64 / 1073741824.0))
-                .unwrap_or_else(|_| "无法读取（可能是 WSL 1 或自定义磁盘）".into());
-            let linux_usage = match row.running {
-                Some(true) => run_wsl(&["--distribution", &row.name, "--exec", "df", "-Pk", "/"])
-                    .and_then(|output| parse_root_usage(&output)),
-                Some(false) => Ok("发行版已停止，启动后可读取 Linux 磁盘用量。".into()),
-                None => Ok("运行状态未知，暂时无法读取 Linux 磁盘用量。".into()),
+            let snapshot = disk_snapshot(distro)?;
+            let size = snapshot.vhdx_bytes
+                .map(|bytes| format!("{:.2} GiB", bytes as f64 / 1073741824.0))
+                .unwrap_or_else(|| "无法读取（可能是 WSL 1 或自定义磁盘）".into());
+            let linux_usage = match (snapshot.running, snapshot.root_usage) {
+                (Some(true), Ok(Some(usage))) => format_root_usage(&usage),
+                (Some(true), Ok(None)) => "Linux 磁盘用量暂不可用：未找到 Linux 根文件系统。".into(),
+                (Some(true), Err(error)) => format!("Linux 磁盘用量暂不可用：{error}"),
+                (Some(false), _) => "发行版已停止，启动后可读取 Linux 磁盘用量。".into(),
+                (None, _) => "运行状态未知，暂时无法读取 Linux 磁盘用量。".into(),
             };
-            Ok(format!("注册目录：{}\nVHDX 文件长度：{size}\n{}", super::display_windows_path(&disk.to_string_lossy()),
-                linux_usage.unwrap_or_else(|error| format!("Linux 磁盘用量暂不可用：{error}"))))
+            Ok(format!("注册目录：{}\nVHDX 文件长度：{size}\n{linux_usage}", snapshot.storage_path))
         }
+        Management::Compact { distro } => compact_vhdx(distro, task),
         Management::Move { distro, destination } => {
             let row = instance(distro)?;
             if row.version != Some(2) || row.running != Some(false) {
@@ -92,7 +179,8 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             if row.version != Some(2) || distributions()?.iter().any(|d| d.running != Some(false)) {
                 return Err("扩容前请先关闭全部 WSL 发行版。所选发行版须为 WSL 2。".into());
             }
-            let mb = resource_mib(size).filter(|n| *n > 0).ok_or("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。")?;
+            let mb = resource_mib(size).filter(|n| *n > 0)
+                .ok_or("请输入大于 0 的有效磁盘容量（如 64 GiB、256GB 或 1TB）。")?;
             let size = format!("{mb}MB");
             task.phase("正在扩展虚拟磁盘，由 WSL 调整文件系统", false);
             run_wsl(&["--shutdown"])?;
@@ -188,6 +276,9 @@ pub fn manage(operation: Management<'_>, task: &TaskReporter<'_>) -> Result<Stri
             let row = instance(distro)?;
             if row.running != Some(true) { return Err("请先启动发行版。".into()); }
             if !matches!(mode, "start" | "stop" | "status") { return Err("未知的 SSH 操作。".into()); }
+            if run_wsl(&["--distribution", &row.name, "--exec", "/bin/sh", "-c", "test -d /run/systemd/system"]).is_err() {
+                return Err("发行版须启用 systemd 并安装 OpenSSH Server。".into());
+            }
             let service = ["ssh.service", "sshd.service"].into_iter().find(|service| {
                 run_wsl(&["--distribution", &row.name, "--exec", "systemctl", "cat", service]).is_ok()
             }).ok_or("发行版须启用 systemd 并安装 OpenSSH Server。")?;
@@ -274,7 +365,7 @@ fn code_home_uri(name: &str) -> Result<String, String> {
     Ok(format!("vscode-remote://wsl+{}{}", encode(name), home.split('/').map(encode).collect::<Vec<_>>().join("/")))
 }
 
-/// Locate `Code.exe`: an explicit override wins, otherwise the usual
+/// Locate an editor executable: an explicit override wins, otherwise the usual
 /// per-user and machine-wide install locations are probed.
 fn code_executable(override_path: Option<&str>) -> Result<PathBuf, String> {
     if let Some(value) = override_path.filter(|value| !value.trim().is_empty()) {
@@ -282,32 +373,66 @@ fn code_executable(override_path: Option<&str>) -> Result<PathBuf, String> {
         if !path.is_file() {
             return Err(format!("指定的 Code.exe 不存在：{}", path.display()));
         }
-        if !path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Code.exe") || name.eq_ignore_ascii_case("Code - Insiders.exe")) {
-            return Err("请选择 VS Code 或 VS Code Insiders 的可执行文件。".into());
+        if !path.file_name().is_some_and(is_supported_editor_exe) {
+            return Err("请选择受支持的编辑器可执行文件（VS Code、Cursor、Windsurf、VSCodium 或 Antigravity）。".into());
         }
         return Ok(path);
     }
-    let mut candidates = Vec::new();
+    let mut roots = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("Programs/Microsoft VS Code/Code.exe"));
+        roots.push(PathBuf::from(local).join("Programs"));
     }
     if let Some(programs) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(programs).join("Microsoft VS Code/Code.exe"));
+        roots.push(PathBuf::from(programs));
     }
     if let Some(programs) = std::env::var_os("ProgramFiles(x86)") {
-        candidates.push(PathBuf::from(programs).join("Microsoft VS Code/Code.exe"));
+        roots.push(PathBuf::from(programs));
     }
-    let insiders: Vec<_> = candidates.iter().filter_map(|path| path.parent()?.parent())
-        .map(|dir| dir.join("Microsoft VS Code Insiders/Code - Insiders.exe")).collect();
-    candidates.extend(insiders);
-    candidates.into_iter().find(|path| path.is_file())
-        .ok_or_else(|| "未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。".into())
+    let candidates = [
+        ("Microsoft VS Code", "Code.exe"),
+        ("Microsoft VS Code Insiders", "Code - Insiders.exe"),
+        ("cursor", "Cursor.exe"),
+        ("Windsurf", "Windsurf.exe"),
+        ("VSCodium", "VSCodium.exe"),
+        ("Antigravity", "Antigravity.exe"),
+    ];
+    for (folder, exe) in candidates {
+        for root in &roots {
+            let path = root.join(folder).join(exe);
+            if path.is_file() { return Ok(path); }
+        }
+    }
+    Err("未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。".into())
 }
 
-/// Ask VS Code whether the WSL extension is installed.
+fn is_supported_editor_exe(name: &OsStr) -> bool {
+    editor_shim_name(name).is_some()
+}
+
+fn editor_shim_name(name: &OsStr) -> Option<&'static str> {
+    let lower = name.to_str()?.to_ascii_lowercase();
+    match lower.as_str() {
+        "code.exe" => Some("code.cmd"),
+        "code - insiders.exe" => Some("code-insiders.cmd"),
+        "cursor.exe" => Some("cursor.cmd"),
+        "windsurf.exe" => Some("windsurf.cmd"),
+        "vscodium.exe" => Some("codium.cmd"),
+        "antigravity.exe" => Some("antigravity.cmd"),
+        _ => None,
+    }
+}
+
+fn has_wsl_extension(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        let id = line.trim().split('@').next().unwrap_or("").to_ascii_lowercase();
+        id.ends_with("remote-wsl")
+    })
+}
+
+/// Ask the editor whether a Remote-WSL extension is installed.
 fn ensure_wsl_extension(executable: &Path) -> Result<bool, String> {
-    // `Code.exe` is a GUI-subsystem binary: a command-line query through it can
-    // pop a window or hang. The CLI shim next to it runs headless.
+    // GUI-subsystem binaries can pop a window or hang on CLI queries; use the
+    // headless `bin\*.cmd` shim beside the executable when available.
     let query = cli_shim(executable).unwrap_or_else(|| executable.to_path_buf());
     let mut command = Command::new(&query);
     command.args(["--list-extensions", "--show-versions"]).stdin(std::process::Stdio::null())
@@ -325,14 +450,18 @@ fn ensure_wsl_extension(executable: &Path) -> Result<bool, String> {
     };
     let bytes = reader.join().unwrap_or_default();
     if !status.success() { return Err("VS Code 扩展查询没有成功返回。".into()); }
-    let listing = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-    Ok(listing.lines().any(|line| line.trim_start().starts_with("ms-vscode-remote.remote-wsl")))
+    let listing = String::from_utf8_lossy(&bytes);
+    Ok(has_wsl_extension(&listing))
 }
 
-/// Locate the command-line shim (`bin\code.cmd`) that ships beside `Code.exe`.
+/// Locate the command-line shim (`bin\*.cmd`) that ships beside the editor binary.
 fn cli_shim(executable: &Path) -> Option<PathBuf> {
     let folder = executable.parent()?;
-    let candidates = ["code.cmd", "code-insiders.cmd"];
+    if let Some(preferred) = executable.file_name().and_then(editor_shim_name) {
+        let candidate = folder.join("bin").join(preferred);
+        if candidate.is_file() { return Some(candidate); }
+    }
+    let candidates = ["code.cmd", "code-insiders.cmd", "cursor.cmd", "windsurf.cmd", "codium.cmd", "antigravity.cmd"];
     candidates.iter().map(|name| folder.join("bin").join(name))
         .find(|path| path.is_file())
 }
@@ -400,10 +529,19 @@ fn summarise_listeners(raw: &str) -> String {
             }
             "CFG" => {
                 let lower = line.to_ascii_lowercase();
-                if let Some(port) = lower.strip_prefix("port").and_then(|rest| rest.split_whitespace().next()) {
-                    if port.bytes().all(|b| b.is_ascii_digit()) { ports.push(port.to_owned()); }
-                } else if let Some(address) = lower.strip_prefix("listenaddress").and_then(|rest| rest.split_whitespace().next()) {
-                    listen_addresses.push(address.to_owned());
+                let mut tokens = lower.split_whitespace();
+                match tokens.next() {
+                    Some("port") => {
+                        if let Some(port) = tokens.next().filter(|port| port.bytes().all(|b| b.is_ascii_digit())) {
+                            ports.push(port.to_owned());
+                        }
+                    }
+                    Some("listenaddress") => {
+                        if let Some(address) = tokens.next() {
+                            listen_addresses.push(address.to_owned());
+                        }
+                    }
+                    _ => {}
                 }
             }
             "SOCKET" => {
@@ -442,7 +580,10 @@ fn summarise_listeners(raw: &str) -> String {
     // `ss` renders a wildcard bind as `0.0.0.0`, `*` or `[::]` depending on the
     // iproute2 build, so all three mean "listening everywhere".
     let host_of = |bind: &str| bind.rsplit_once(':').map_or(bind, |(host, _)| host).to_owned();
-    let wildcard = |bind: &str| matches!(host_of(bind).as_str(), "0.0.0.0" | "*" | "[::]" | "::");
+    let wildcard = |bind: &str| {
+        matches!(host_of(bind).as_str(), "0.0.0.0" | "*" | "[::]" | "::")
+            || (!bind.contains(':') && bind.parse::<u16>().is_ok())
+    };
     let loopback = |bind: &str| {
         let host = host_of(bind);
         host.starts_with("127.") || matches!(host.as_str(), "[::1]" | "::1")
@@ -550,16 +691,156 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn parse_root_usage(output: &str) -> Result<String, String> {
+pub fn disk_snapshot(distro: &str) -> Result<DiskSnapshot, String> {
+    let row = instance(distro)?;
+    let disk = storage(&row.name)?;
+    let file = disk.join("ext4.vhdx");
+    let vhdx_bytes = fs::metadata(&file).ok().filter(|m| m.is_file()).map(|m| m.len());
+    let root_usage = match row.running {
+        Some(true) => run_wsl(&["--distribution", &row.name, "--exec", "df", "-Pk", "/"])
+            .and_then(|output| parse_root_usage_kib(&output))
+            .map(Some),
+        _ => Ok(None),
+    };
+    Ok(DiskSnapshot {
+        name: row.name,
+        version: row.version,
+        running: row.running,
+        storage_path: super::display_windows_path(&disk.to_string_lossy()),
+        vhdx_bytes,
+        root_usage,
+    })
+}
+
+fn parse_root_usage_kib(output: &str) -> Result<RootUsage, String> {
     let columns = output.lines().find_map(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
         (fields.len() == 6 && fields[5] == "/").then_some(fields)
     }).ok_or("未找到 Linux 根文件系统。")?;
-    let format_size = |value: &str| value.parse::<u64>()
-        .map(|blocks| format!("{:.2} GiB", blocks as f64 / 1048576.0))
-        .map_err(|_| "无法解析 Linux 磁盘容量。");
-    Ok(format!("Linux 根文件系统：总容量 {} · 已用 {} · 可用 {}",
-        format_size(columns[1])?, format_size(columns[2])?, format_size(columns[3])?))
+    let parse = |value: &str| value.parse::<u64>().map_err(|_| "无法解析 Linux 磁盘容量。".to_owned());
+    Ok(RootUsage {
+        total_kib: parse(columns[1])?,
+        used_kib: parse(columns[2])?,
+        available_kib: parse(columns[3])?,
+    })
+}
+
+fn format_root_usage(usage: &RootUsage) -> String {
+    let gib = |kib: u64| format!("{:.2} GiB", kib as f64 / 1_048_576.0);
+    format!("Linux 根文件系统：总容量 {} · 已用 {} · 可用 {}",
+        gib(usage.total_kib), gib(usage.used_kib), gib(usage.available_kib))
+}
+
+#[cfg(test)]
+fn parse_root_usage(output: &str) -> Result<String, String> {
+    parse_root_usage_kib(output).map(|usage| format_root_usage(&usage))
+}
+
+fn compact_vhdx(distro: &str, task: &TaskReporter<'_>) -> Result<String, String> {
+    let row = instance(distro)?;
+    if row.version != Some(2) {
+        return Err("空间回收需要 WSL 2 发行版。".into());
+    }
+    let vhdx = storage(&row.name)?.join("ext4.vhdx");
+    let before_bytes = fs::metadata(&vhdx)
+        .map_err(|_| "找不到该发行版的 VHDX 磁盘文件。".to_owned())?
+        .len();
+    task.check_cancelled()?;
+    task.phase("正在发行版内释放未使用的数据块（fstrim）", true);
+    let _ = run_wsl_for(
+        &[
+            "--distribution", &row.name, "--user", "root", "--exec", "/bin/sh", "-c",
+            "if command -v fstrim >/dev/null 2>&1; then fstrim -v / >/dev/null 2>&1 || true; fi",
+        ],
+        Duration::from_secs(600),
+    );
+    task.check_cancelled()?;
+    task.phase("正在停止发行版并启用稀疏 VHDX 回收空间", false);
+    if instance(&row.name)?.running != Some(false) {
+        run_wsl(&["--terminate", &row.name])?;
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            if instance(&row.name)?.running == Some(false) { break; }
+            if Instant::now() >= until {
+                return Err("发行版尚未确认停止，无法执行空间回收。".into());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    run_wsl_for(&["--manage", &row.name, "--set-sparse", "true", "--allow-unsafe"], Duration::from_secs(3600))?;
+    let after_bytes = fs::metadata(&vhdx).map(|m| m.len()).unwrap_or(before_bytes);
+    Ok(format_compact_result(&row.name, before_bytes, after_bytes))
+}
+
+fn format_compact_result(name: &str, before_bytes: u64, after_bytes: u64) -> String {
+    if after_bytes < before_bytes {
+        format!(
+            "「{name}」空间回收已完成：VHDX {} → {}（释放 {}）。",
+            format_bytes(before_bytes),
+            format_bytes(after_bytes),
+            format_bytes(before_bytes - after_bytes)
+        )
+    } else {
+        format!("「{name}」已启用稀疏模式：VHDX 当前为 {}（暂无可立即释放的空闲空间）。", format_bytes(after_bytes))
+    }
+}
+
+pub fn read_wsl2_config() -> Result<Wsl2Config, String> {
+    let path = global_config()?;
+    let exists = path.is_file();
+    let text = read_config(&path)?;
+    Ok(parse_wsl2_config(&path.to_string_lossy(), exists, &text))
+}
+
+fn parse_wsl2_config(path: &str, exists: bool, text: &str) -> Wsl2Config {
+    let value = |key: &str| read_wsl2_value(text, key).filter(|v| !v.is_empty());
+    Wsl2Config {
+        path: path.to_owned(),
+        exists,
+        processors: value("processors"),
+        memory: value("memory"),
+        swap: value("swap"),
+        auto_proxy: value("autoProxy"),
+        networking_mode: value("networkingMode"),
+        dns_tunneling: value("dnsTunneling"),
+        firewall: value("firewall"),
+        auto_memory_reclaim: value("autoMemoryReclaim"),
+        sparse_vhd: value("sparseVhd"),
+    }
+}
+
+fn advanced_wsl2_values(
+    networking_mode: &str,
+    dns_tunneling: &str,
+    firewall: &str,
+    auto_memory_reclaim: &str,
+    sparse_vhd: &str,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let mut values = Vec::new();
+    let specs: [(&str, &str, &[&str]); 5] = [
+        ("networkingMode", networking_mode, &["nat", "mirrored"]),
+        ("dnsTunneling", dns_tunneling, &["true", "false"]),
+        ("firewall", firewall, &["true", "false"]),
+        ("autoMemoryReclaim", auto_memory_reclaim, &["disabled", "gradual", "dropcache"]),
+        ("sparseVhd", sparse_vhd, &["true", "false"]),
+    ];
+    for (key, raw, allowed) in specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { continue; }
+        if trimmed.eq_ignore_ascii_case("default") {
+            values.push((key, String::new()));
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(&canonical) = allowed.iter().find(|&&item| item == lower) else {
+            return Err(format!("无效的 {key} 选项：{trimmed}"));
+        };
+        values.push((key, canonical.to_owned()));
+    }
+    if values.is_empty() {
+        return Err("请至少选择一项 WSL 2 高级配置。".into());
+    }
+    Ok(values)
 }
 
 fn absolute(value: &str) -> Result<PathBuf, String> {
@@ -765,11 +1046,24 @@ fn write_config(path: &Path, parent: &Path, updated: &str, original: &str) -> Re
     Ok(())
 }
 
+fn lock_wslconfig(file: &fs::File) -> std::io::Result<()> {
+    for delay in [5, 10, 20, 40, 80, 160, 320] {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(delay)),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    file.try_lock().map_err(Into::into)
+}
+
 fn save_wsl2(path: &Path, current: &str, updated: &str, label: &str) -> Result<String, String> {
+    static WSLCONFIG_WRITE: Mutex<()> = Mutex::new(());
+    let _writer = WSLCONFIG_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let parent = path.parent().ok_or("找不到配置目录。")?;
     let guard = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(parent.join(".wslconfig.wsl-desktop.lock")).map_err(io_error)?;
-    guard.try_lock().map_err(|error| format!("有另一个窗口正在更新 WSL 配置，请稍后重试：{error}"))?;
+    lock_wslconfig(&guard).map_err(|error| format!("有另一个窗口正在更新 WSL 配置，请稍后重试：{error}"))?;
     if read_config(path)? != current {
         return Err(".wslconfig 已被修改，请重新读取后保存。".into());
     }
@@ -1039,5 +1333,64 @@ mod tests {
                      SS\nLISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n\
                      IP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
         assert!(summarise_listeners(bound).contains("只监听回环"), "{bound}");
+
+        // `ListenStream=22` yields bare port `22 (Stream)` which listens on all interfaces.
+        let bare_socket = "SS\nLISTEN 0 128 127.0.0.1:22 0.0.0.0:*\nSOCKET\n22 (Stream)\nIP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
+        assert!(!summarise_listeners(bare_socket).contains("只监听回环"));
+
+        // `portforwarding` must not be matched by `port`.
+        let extra_cfg = "CFG\nportforwarding yes\nport 2222\nIP\n6: eth3 inet 10.0.0.7/24 brd 10.0.0.255 scope global eth3\n";
+        let text = summarise_listeners(extra_cfg);
+        assert!(text.contains("10.0.0.7:2222"), "{text}");
+    }
+
+    #[test]
+    fn parses_advanced_wsl2_options_and_resets() {
+        let edits = super::advanced_wsl2_values("Mirrored", "TRUE", "default", "dropcache", "false").unwrap();
+        let updated = super::update_wsl2("[wsl2]\nfirewall=true\nmemory=8GB\n", &edits).unwrap();
+        assert!(updated.contains("networkingMode=mirrored"));
+        assert!(updated.contains("dnsTunneling=true"));
+        assert!(updated.contains("autoMemoryReclaim=dropcache"));
+        assert!(updated.contains("sparseVhd=false"));
+        assert!(!updated.contains("firewall="));
+        assert!(updated.contains("memory=8GB"));
+        let parsed = super::parse_wsl2_config("C:/Users/demo/.wslconfig", true, &updated);
+        assert_eq!(parsed.networking_mode.as_deref(), Some("mirrored"));
+        assert_eq!(parsed.auto_memory_reclaim.as_deref(), Some("dropcache"));
+        assert_eq!(parsed.firewall, None);
+        assert!(super::advanced_wsl2_values("", "", "", "", "").is_err());
+        assert!(super::advanced_wsl2_values("bridged", "", "", "", "").is_err());
+    }
+
+    #[test]
+    fn formats_compact_results_and_supports_editors() {
+        let shrunk = super::format_compact_result("Ubuntu", 10 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024);
+        assert!(shrunk.contains("释放 4.00 GiB"), "{shrunk}");
+        let same = super::format_compact_result("Ubuntu", 4 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024);
+        assert!(same.contains("已启用稀疏模式"), "{same}");
+
+        for exe in ["Code.exe", "Code - Insiders.exe", "Cursor.exe", "Windsurf.exe", "VSCodium.exe", "Antigravity.exe"] {
+            assert!(super::is_supported_editor_exe(std::ffi::OsStr::new(exe)), "{exe}");
+        }
+        assert!(!super::is_supported_editor_exe(std::ffi::OsStr::new("notepad.exe")));
+        assert!(super::has_wsl_extension("anysphere.remote-wsl@1.0.0\n"));
+        assert!(super::has_wsl_extension("google.antigravity-remote-wsl@0.1.0\n"));
+        assert!(!super::has_wsl_extension("ms-python.python@2026.1.0\n"));
+    }
+
+    #[test]
+    fn save_wsl2_retries_transient_lock_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".wslconfig");
+        fs::write(&config_path, "[wsl2]\nmemory=4GB\n").unwrap();
+        let lock_file = fs::File::create(dir.path().join(".wslconfig.wsl-desktop.lock")).unwrap();
+        lock_file.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(lock_file);
+        });
+        let msg = super::save_wsl2(&config_path, "[wsl2]\nmemory=4GB\n", "[wsl2]\nmemory=8GB\n", "资源设置").unwrap();
+        assert!(msg.contains("资源设置已保存"));
+        release.join().unwrap();
     }
 }

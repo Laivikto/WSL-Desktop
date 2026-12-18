@@ -22,7 +22,7 @@ impl Journal {
     fn open(folder: &Path) -> Result<Self, String> {
         let guard = OpenOptions::new().create(true).truncate(false).read(true).write(true)
             .open(folder.join("tasks.lock")).map_err(error_text)?;
-        guard.try_lock().map_err(|error| i18n::t("task.lock_failed", &[("error", &error.to_string())]))?;
+        guard.try_lock().map_err(|error| i18n::render(0, "task.lock_failed", &[("error", &error.to_string())]))?;
         let path = folder.join("tasks.json");
         let records = read(&path)?;
         Ok(Self { path, records, _guard: guard })
@@ -41,14 +41,14 @@ impl Journal {
     pub fn begin_dispatch(folder: &Path, name: &str, subject: &str, context: Value, id: Option<&str>) -> Result<Self, String> {
         let mut journal = Self::open(folder)?;
         if id.is_some_and(|id| journal.records.iter().any(|entry| entry["id"] == id)) {
-            return Err(i18n::t("task.already_recorded", &[]));
+            return Err(i18n::render(0, "task.already_recorded", &[]));
         }
         journal.mark_interrupted();
         journal.recover_scratch();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         journal.records.insert(0, json!({
             "name": name, "subject": subject, "status": "进行中",
-            "message": i18n::t("task.preparing", &[]), "started": now.as_secs(),
+            "message": i18n::render(0, "task.preparing", &[]), "started": now.as_secs(),
             "id": id.map(str::to_owned).unwrap_or_else(|| format!("{}-{}", std::process::id(), now.as_nanos())), "context": context
         }));
         journal.records.truncate(LIMIT);
@@ -96,7 +96,7 @@ impl Journal {
             match scratch::recover(&record["scratch"]) {
                 Ok(removed) => {
                     if removed {
-                        record["scratch_notice"] = json!(i18n::t("task.scratch_recovered", &[]));
+                        record["scratch_notice"] = json!(i18n::render(0, "task.scratch_recovered", &[]));
                     } else if record["scratch_notice"].is_string() {
                         record.as_object_mut().unwrap().remove("scratch_notice");
                     }
@@ -246,6 +246,9 @@ mod tests {
         let entries = snapshot(folder.path()).unwrap();
         assert_eq!(entries[0]["status"], "待核对");
         assert_eq!(entries[0]["message"], "正在导出");
+        let task = Journal::begin(folder.path(), "克隆", "dev").unwrap();
+        assert_eq!(snapshot(folder.path()).unwrap()[0]["message"], "正在准备任务");
+        drop(task);
         let mut task = Journal::begin(folder.path(), "克隆", "dev").unwrap();
         task.finish("已完成", "已注册").unwrap();
         drop(task);

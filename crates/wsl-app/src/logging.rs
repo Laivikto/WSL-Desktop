@@ -125,7 +125,8 @@ pub fn save(data: &Path, folder: &str, retention: &str, interval: &str, max_byte
     let level = Level::parse(level).ok_or("日志级别须为 error、warn、info 或 debug。")?;
     let _probe = tempfile::NamedTempFile::new_in(&folder).map_err(error_text)?;
     let previous = settings.folder.clone();
-    if previous != folder { settings.last_cleanup = None; }
+    let changed_folder = !same_directory(&previous, &folder);
+    if changed_folder { settings.last_cleanup = None; }
     settings.folder = folder;
     settings.retention = retention;
     settings.interval = interval;
@@ -134,12 +135,27 @@ pub fn save(data: &Path, folder: &str, retention: &str, interval: &str, max_byte
     settings.persist(data)?;
     if let Ok(mut cached) = WRITE_SETTINGS.lock() { *cached = None; }
     drop(_guard);
-    let history = if copy_history && previous != settings.folder {
+    let history = if copy_history && changed_folder {
         Some(copy_log_history(&previous, &settings.folder))
     } else {
         None
     };
     Ok((settings, history))
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(left), fs::canonicalize(right)) {
+        return a == b;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        norm(left) == norm(right)
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 #[derive(Default)]
@@ -410,7 +426,7 @@ fn settings_lock(data: &Path) -> Result<(File, std::sync::MutexGuard<'static, ()
 }
 
 fn error_text(error: impl std::fmt::Display) -> String {
-    i18n::t("logs.error", &[("error", &error.to_string())])
+    i18n::render(0, "logs.error", &[("error", &error.to_string())])
 }
 
 #[cfg(test)]
@@ -471,6 +487,17 @@ mod tests {
         assert_eq!(fs::read_to_string(new.join(keep)).unwrap(), "保留");
         assert_eq!(fs::read_to_string(new.join(collision)).unwrap(), "new");
         assert!(!new.join("unrelated.log").exists());
+    }
+
+    #[test]
+    fn save_treats_equivalent_folder_paths_as_unchanged() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        fs::write(logs.join("wsl-desktop-2026-01-02.log"), "ok\n").unwrap();
+        let uppercase = logs.to_string_lossy().to_ascii_uppercase() + "\\";
+        let (_, history) = save(data.path(), &uppercase, "3", "3", "8", "info", true).unwrap();
+        assert!(history.is_none());
     }
 
     #[test]

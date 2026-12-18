@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{fs::OpenOptions, io::{self, BufRead, Read, Write}, path::Path};
-use wsl_core::{act, distributions, Action};
+use wsl_core::{act, disk_snapshot, distributions, environment_report, read_wsl2_config, Action, DiskSnapshot};
 
 const VERSION: &str = "2025-11-25";
 
@@ -47,7 +47,7 @@ pub fn serve() -> io::Result<()> {
                 if request["method"] == "tools/call" && request.get("id").is_some() {
                     sequence += 1;
                     let tool = request["params"]["name"].as_str()
-                        .filter(|name| matches!(*name, "wsl_list" | "wsl_start" | "wsl_stop"))
+                        .filter(|name| matches!(*name, "wsl_list" | "wsl_start" | "wsl_stop" | "wsl_environment" | "wsl_disk_info" | "wsl_config"))
                         .unwrap_or("unknown");
                     let context = json!({"windows_user": windows_user, "client_declared": client,
                         "server_pid": std::process::id(), "sequence": sequence, "tool": tool, "scope": allowed,
@@ -133,7 +133,12 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
         "ping" => json!({}),
         _ if !*initialized => return Some(rpc_error(id, -32002, "server not initialized")),
         "tools/list" => {
-            let mut tools = vec![tool("wsl_list", "List local WSL distributions and their status", true)];
+            let mut tools = vec![
+                tool("wsl_list", "List local WSL distributions and their status", true),
+                tool("wsl_environment", "Report WSL version and status diagnostics", true),
+                disk_info_tool(),
+                tool("wsl_config", "Read global WSL 2 settings from .wslconfig", true),
+            ];
             if allowed.is_some() {
                 tools.push(tool("wsl_start", "Start the WSL distribution selected when starting this server", false));
                 tools.push(tool("wsl_stop", "Stop the selected WSL distribution and its running processes", false));
@@ -142,16 +147,68 @@ fn handle(request: &Value, initialized: &mut bool, allowed: Option<&str>) -> Opt
         }
         "tools/call" => {
             let args = &request["params"]["arguments"];
-            if !args.is_null() && !args.as_object().is_some_and(|object| object.is_empty()) {
-                return Some(rpc_error(id, -32602, "this tool takes no arguments"));
-            }
-            let result = match request["params"]["name"].as_str() {
+            let tool_name = request["params"]["name"].as_str();
+            let disk_target = if tool_name == Some("wsl_disk_info") {
+                match parse_disk_info_args(args, allowed) {
+                    Ok(target) => target,
+                    Err(message) => return Some(rpc_error(id, -32602, message)),
+                }
+            } else {
+                if !args.is_null() && !args.as_object().is_some_and(|object| object.is_empty()) {
+                    return Some(rpc_error(id, -32602, "this tool takes no arguments"));
+                }
+                None
+            };
+            let result = match tool_name {
                 Some("wsl_list") => distributions().and_then(|rows| {
                     let content: Vec<_> = rows.into_iter()
                         .filter(|row| allowed.is_none_or(|name| row.name.eq_ignore_ascii_case(name)))
                         .map(|row| json!({"name":row.name,"version":row.version,"running":row.running,"default":row.default}))
                         .collect();
                     serde_json::to_string(&content).map_err(|error| error.to_string())
+                }),
+                Some("wsl_environment") => {
+                    let [version, status] = environment_report();
+                    let entry = |result: Result<String, String>| match result {
+                        Ok(output) => json!({"ok": true, "output": output.trim()}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    };
+                    serde_json::to_string(&json!({
+                        "version": entry(version.1),
+                        "status": entry(status.1),
+                    })).map_err(|error| error.to_string())
+                }
+                Some("wsl_disk_info") => {
+                    if let Some(target) = disk_target {
+                        disk_snapshot(&target).and_then(|snapshot| {
+                            serde_json::to_string(&snapshot_json(snapshot)).map_err(|error| error.to_string())
+                        })
+                    } else {
+                        distributions().and_then(|rows| {
+                            let content: Vec<_> = rows.into_iter().map(|row| match disk_snapshot(&row.name) {
+                                Ok(snapshot) => snapshot_json(snapshot),
+                                Err(error) => json!({"name": row.name, "error": error}),
+                            }).collect();
+                            serde_json::to_string(&content).map_err(|error| error.to_string())
+                        })
+                    }
+                }
+                Some("wsl_config") => read_wsl2_config().and_then(|cfg| {
+                    serde_json::to_string(&json!({
+                        "path": cfg.path,
+                        "exists": cfg.exists,
+                        "wsl2": {
+                            "processors": cfg.processors,
+                            "memory": cfg.memory,
+                            "swap": cfg.swap,
+                            "autoProxy": cfg.auto_proxy,
+                            "networkingMode": cfg.networking_mode,
+                            "dnsTunneling": cfg.dns_tunneling,
+                            "firewall": cfg.firewall,
+                            "autoMemoryReclaim": cfg.auto_memory_reclaim,
+                            "sparseVhd": cfg.sparse_vhd,
+                        }
+                    })).map_err(|error| error.to_string())
                 }),
                 Some(name @ ("wsl_start" | "wsl_stop")) if allowed.is_some() => {
                     let target = allowed.unwrap();
@@ -186,6 +243,76 @@ fn tool(name: &str, description: &str, read_only: bool) -> Value {
     json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "annotations":{"readOnlyHint":read_only,"destructiveHint":name=="wsl_stop","openWorldHint":false}})
+}
+
+fn disk_info_tool() -> Value {
+    json!({
+        "name": "wsl_disk_info",
+        "description": "Inspect storage location, VHDX size, and running root disk usage",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "distro": {
+                    "type": "string",
+                    "description": "Optional distribution name"
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+    })
+}
+
+fn parse_disk_info_args(args: &Value, allowed: Option<&str>) -> Result<Option<String>, &'static str> {
+    if args.is_null() {
+        return Ok(allowed.map(str::to_owned));
+    }
+    let Some(object) = args.as_object() else {
+        return Err("arguments must be an object");
+    };
+    if object.keys().any(|key| key != "distro") {
+        return Err("unexpected argument");
+    }
+    let requested = match object.get("distro") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || !valid_lifecycle_name(trimmed) {
+                return Err("invalid distribution name");
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err("distro must be a string"),
+    };
+    if let Some(scoped) = allowed {
+        if let Some(name) = requested.as_deref() {
+            if !name.eq_ignore_ascii_case(scoped) {
+                return Err("distribution outside configured scope");
+            }
+        }
+        return Ok(Some(scoped.to_owned()));
+    }
+    Ok(requested)
+}
+
+fn snapshot_json(snapshot: DiskSnapshot) -> Value {
+    let root_usage = match snapshot.root_usage {
+        Ok(Some(usage)) => json!({
+            "total_kib": usage.total_kib,
+            "used_kib": usage.used_kib,
+            "available_kib": usage.available_kib,
+        }),
+        Ok(None) => Value::Null,
+        Err(error) => json!({"error": error}),
+    };
+    json!({
+        "name": snapshot.name,
+        "version": snapshot.version,
+        "running": snapshot.running,
+        "storage_path": snapshot.storage_path,
+        "vhdx_bytes": snapshot.vhdx_bytes,
+        "root_usage": root_usage,
+    })
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -224,10 +351,34 @@ mod tests {
     #[test]
     fn lifecycle_requires_an_explicit_instance() {
         let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
-        assert_eq!(handle(&list, &mut true, None).unwrap()["result"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(handle(&list, &mut true, Some("dev")).unwrap()["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(handle(&list, &mut true, None).unwrap()["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(handle(&list, &mut true, Some("dev")).unwrap()["result"]["tools"].as_array().unwrap().len(), 6);
         let arbitrary = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"wsl_stop","arguments":{"distro":"other"}}});
         assert_eq!(handle(&arbitrary, &mut true, Some("dev")).unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn diagnostic_tools_validate_arguments_and_read_config() {
+        let bad_env = json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"wsl_environment","arguments":{"extra":1}}});
+        assert_eq!(handle(&bad_env, &mut true, None).unwrap()["error"]["code"], -32602);
+
+        let bad_cfg = json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"wsl_config","arguments":{"extra":1}}});
+        assert_eq!(handle(&bad_cfg, &mut true, None).unwrap()["error"]["code"], -32602);
+
+        let bad_disk_key = json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"wsl_disk_info","arguments":{"unknown":"Ubuntu"}}});
+        assert_eq!(handle(&bad_disk_key, &mut true, None).unwrap()["error"]["code"], -32602);
+
+        let bad_disk_type = json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"wsl_disk_info","arguments":{"distro":123}}});
+        assert_eq!(handle(&bad_disk_type, &mut true, None).unwrap()["error"]["code"], -32602);
+
+        let out_of_scope = json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"wsl_disk_info","arguments":{"distro":"other"}}});
+        assert_eq!(handle(&out_of_scope, &mut true, Some("dev")).unwrap()["error"]["code"], -32602);
+
+        let cfg = json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"wsl_config","arguments":{}}});
+        let reply = handle(&cfg, &mut true, None).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let parsed: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(parsed.get("path").is_some() && parsed["wsl2"].is_object(), "{parsed}");
     }
 
     #[test]
@@ -246,7 +397,7 @@ mod tests {
         let notify = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         assert!(handle(&notify, &mut initialized, None).is_none());
         assert!(initialized);
-        assert_eq!(handle(&list, &mut initialized, None).unwrap()["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(handle(&list, &mut initialized, None).unwrap()["result"]["tools"].as_array().unwrap().len(), 4);
     }
 
     #[test]

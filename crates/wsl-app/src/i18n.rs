@@ -57,8 +57,18 @@ pub fn render(language: u8, id: &str, args: &[(&str, &str)]) -> String {
 
 const TASK_KINDS: &[&str] = &[
     "kind.move", "kind.resize", "kind.backup", "kind.restore", "kind.hermes_env",
-    "kind.clone", "kind.migrate", "kind.install", "kind.hermes_install",
+    "kind.clone", "kind.migrate", "kind.install", "kind.hermes_install", "kind.compact",
 ];
+
+pub fn task_subject(subject: &str) -> String {
+    let translated = t("task.default_location", &[]);
+    for marker in ["WSL 默认位置", "WSL default location", "WSL 既定の場所"] {
+        if let Some(prefix) = subject.strip_suffix(marker) {
+            return format!("{prefix}{translated}");
+        }
+    }
+    subject.to_owned()
+}
 
 /// Older journal entries stored the title in the language active at creation.
 pub fn task_title(title: &str) -> String {
@@ -115,9 +125,17 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("无法读取 Linux 主目录。", "Could not read the Linux home directory.", "Linux ホームディレクトリを取得できません。"),
     ("已有任务正在运行，请完成后重试。", "A task is running. Try again when it finishes.", "タスクの完了後に再試行してください。"),
     ("请输入有效容量（如 1.5 GiB 或 1536 MB），只有交换空间允许填写 0。", "Enter a valid size such as 1.5 GiB or 1536 MB. Only swap can be zero.", "1.5 GiB や 1536 MB などの容量を入力してください。0 はスワップのみ指定できます。"),
+    ("请输入大于 0 的有效磁盘容量（如 64 GiB、256GB 或 1TB）。", "Enter a valid disk size greater than 0 (such as 64 GiB, 256GB, or 1TB).", "0 より大きい有効なディスク容量（64 GiB、256GB、1TB など）を入力してください。"),
     ("请至少填写一项资源设置。", "Enter at least one resource setting.", "リソース設定を少なくとも 1 つ入力してください。"),
+    ("请至少选择一项 WSL 2 高级配置。", "Select at least one WSL 2 advanced setting.", "WSL 2 詳細設定を少なくとも 1 つ選択してください。"),
     ("未在常用安装路径找到 VS Code。请手动指定 Code.exe 的完整路径。", "VS Code was not found. Specify the full path to Code.exe.", "VS Code が見つかりません。Code.exe のフルパスを指定してください。"),
     ("请选择 VS Code 或 VS Code Insiders 的可执行文件。", "Select the VS Code or VS Code Insiders executable.", "VS Code または VS Code Insiders の実行ファイルを選択してください。"),
+    ("请选择受支持的编辑器可执行文件（VS Code、Cursor、Windsurf、VSCodium 或 Antigravity）。", "Choose a supported editor executable (VS Code, Cursor, Windsurf, VSCodium, or Antigravity).", "対応しているエディターの実行ファイル（VS Code、Cursor、Windsurf、VSCodium、Antigravity）を選択してください。"),
+    ("空间回收需要 WSL 2 发行版。", "Space reclaim requires a WSL 2 distribution.", "領域の解放には WSL 2 ディストリビューションが必要です。"),
+    ("找不到该发行版的 VHDX 磁盘文件。", "Could not find the VHDX disk file for this distribution.", "このディストリビューションの VHDX ディスクファイルが見つかりません。"),
+    ("发行版尚未确认停止，无法执行空间回收。", "The distribution did not stop in time to reclaim space.", "ディストリビューションの停止を確認できなかったため、領域を解放できません。"),
+    ("正在发行版内释放未使用的数据块（fstrim）", "Releasing unused blocks inside the distribution (fstrim)", "ディストリビューション内の未使用ブロックを解放しています（fstrim）"),
+    ("正在停止发行版并启用稀疏 VHDX 回收空间", "Stopping the distribution and enabling sparse VHDX reclaim", "ディストリビューションを停止し、スパース VHDX による領域解放を実行しています"),
     ("无法确认源发行版的 WSL 版本。", "Could not determine the source distribution's WSL version.", "移行元のディストリビューションの WSL バージョンを確認できませんでした。"),
     ("请输入完整的绝对路径。", "Enter an absolute path.", "絶対パスを入力してください。"),
     ("请输入有效的新发行版名称，WSL 版本只接受 1 或 2。", "Enter a valid new distribution name and select WSL 1 or 2.", "有効な新しいディストリビューション名を入力し、WSL 1 または 2 を選択してください。"),
@@ -258,6 +276,10 @@ const MESSAGES: &[(&str, &str, &str)] = &[
     ("安装命令已结束，暂时无法确认发行版是否已注册。",
         "The install command finished, but registration could not be verified yet.",
         "インストールコマンドは終了しましたが、登録を確認できませんでした。"),
+    ("正在准备任务", "Preparing the task", "タスクを準備しています"),
+    ("这项任务已有执行记录，请在任务中心核对结果。",
+        "This task already has an execution record. Check the result in the task center.",
+        "このタスクには実行記録があります。タスクセンターで結果を確認してください。"),
 ];
 
 const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
@@ -284,6 +306,10 @@ const ERROR_PREFIXES: &[(&str, &str, &str)] = &[
     ("WSL 命令失败（", "WSL command failed (", "WSL コマンドが失敗しました（"),
     ("无法读取或保存任务队列：", "Could not read or save the task queue: ", "タスクキューを読み取りまたは保存できません："),
     ("另一个窗口正在管理任务队列：", "Another window is managing the task queue: ", "別のウィンドウがタスクキューを管理しています："),
+    ("无法取得任务锁，请确认其他 WSL Desktop 窗口没有正在执行的任务。",
+        "Could not acquire the task lock. Check that no other WSL Desktop window is running a task. ",
+        "タスクロックを取得できません。他の WSL Desktop ウィンドウがタスクを実行していないか確認してください。"),
+    ("无效的 ", "Invalid ", "無効な "),
 ];
 
 const TASK_RESULTS: &[(&str, &str, &str)] = &[
@@ -304,6 +330,22 @@ fn render_task_result(language: u8, message: &str) -> Option<String> {
     }
 
     let (name, status) = message.strip_prefix('「')?.rsplit_once('」')?;
+    if let Some(rest) = status.strip_prefix("空间回收已完成：VHDX ") {
+        if let Some((sizes, freed)) = rest.strip_suffix("）。").and_then(|s| s.split_once("（释放 ")) {
+            return Some(if language == 2 {
+                format!("「{name}」の領域を解放しました：VHDX {sizes}（{freed} 解放）。")
+            } else {
+                format!("Reclaimed space for “{name}”: VHDX {sizes} (freed {freed}).")
+            });
+        }
+    }
+    if let Some(size) = status.strip_prefix("已启用稀疏模式：VHDX 当前为 ").and_then(|s| s.strip_suffix("（暂无可立即释放的空闲空间）。")) {
+        return Some(if language == 2 {
+            format!("「{name}」のスパース VHDX を有効にしました：現在 {size}（今すぐ解放できる空き領域はありません）。")
+        } else {
+            format!("Enabled sparse VHDX for “{name}”: currently {size} (no immediate free space to reclaim).")
+        });
+    }
     if let Some(version) = status.strip_prefix("已作为 WSL ")
         .and_then(|text| text.strip_suffix(" 新发行版注册，并已通过启动校验。"))
         .filter(|value| matches!(*value, "1" | "2"))
@@ -359,6 +401,9 @@ pub fn render_notice(language: u8, message: &str) -> String {
     if let Some(error) = message.strip_prefix("任务记录不可用：") {
         return render(language, "task.journal_unavailable", &[("error", error)]);
     }
+    if let Some(error) = message.strip_prefix("日志管理失败：") {
+        return render(language, "logs.error", &[("error", error)]);
+    }
     if let Some((result, error)) = message.split_once("\n更新临时归档记录失败：") {
         let warning = if ja { "一時アーカイブの記録を更新できません：" } else { "Could not update temporary archive record: " };
         return format!("{}\n{warning}{error}", render_notice(language, result));
@@ -386,6 +431,9 @@ pub fn render_notice(language: u8, message: &str) -> String {
     if let Some(path) = message.strip_suffix(" · 当前使用 WSL 默认资源设置。") {
         return format!("{path} · {}", if ja { "WSL の既定値を使用中" } else { "Using WSL resource defaults" });
     }
+    if let Some(path) = message.strip_suffix(" · 当前未配置额外 WSL 2 高级选项。") {
+        return format!("{path} · {}", if ja { "追加の WSL 2 詳細設定は未構成です。" } else { "No extra WSL 2 advanced options configured." });
+    }
     if message.starts_with("连接成功 · ") || message.starts_with("目标已响应，但不支持 HEAD 探测 · ") {
         let translated = message.replace("自定义代理设置", if ja { "カスタムプロキシ設定" } else { "Custom proxy settings" })
             .replace("自定义代理", if ja { "カスタムプロキシ" } else { "Custom proxy" })
@@ -396,7 +444,7 @@ pub fn render_notice(language: u8, message: &str) -> String {
             if let Some(rest) = translated.strip_prefix(zh) { return format!("{}{rest}", if ja { jp } else { en }); }
         }
     }
-    if message.starts_with("注册目录：") || message.starts_with("SSH 服务 ") || message.starts_with("资源设置已保存") || message.starts_with("WSL 自动代理设置已保存") {
+    if message.starts_with("注册目录：") || message.starts_with("SSH 服务 ") || message.starts_with("资源设置已保存") || message.starts_with("WSL 自动代理设置已保存") || message.starts_with("WSL 2 高级配置已保存") {
         let mut output = message.to_owned();
         for (zh, en, jp) in [
             ("无法读取（可能是 WSL 1 或自定义磁盘）", "Unavailable (WSL 1 or custom disk)", "取得できません（WSL 1 またはカスタムディスク）"),
@@ -414,6 +462,7 @@ pub fn render_notice(language: u8, message: &str) -> String {
             ("只监听回环地址，发行版外的客户端无法连接。请检查 SSH 套接字或服务的监听设置。", "Loopback only. Check SSH socket or service bindings.", "ループバックのみです。SSH ソケットまたはサービスの設定を確認してください。"),
             ("资源设置已保存。", "Resources saved. ", "リソース設定を保存しました。"),
             ("WSL 自动代理设置已保存。", "WSL auto proxy saved. ", "WSL 自動プロキシ設定を保存しました。"),
+            ("WSL 2 高级配置已保存。", "WSL 2 advanced settings saved. ", "WSL 2 詳細設定を保存しました。"),
             ("下次停止全部 WSL 并重新启动后生效。", "Restart all WSL instances to apply. ", "全 WSL の再起動後に適用されます。"),
             ("原配置备份：", "Backup: ", "バックアップ："),
         ] { output = output.replace(zh, if ja { jp } else { en }); }
@@ -520,6 +569,11 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "正在启动本机配置面板…",
             "Starting the local configuration panel…",
             "ローカル設定パネルを起動しています…",
+        ),
+        "hermes.stopping_panel" => (
+            "正在停止本机配置面板…",
+            "Stopping the local configuration panel…",
+            "ローカル設定パネルを停止しています…",
         ),
         "catalog.installing" => (
             "正在安装「{name}」…",
@@ -730,6 +784,7 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "kind.migrate" => ("搬迁 WSL 1", "Migrate WSL 1", "WSL 1 を移行"),
         "kind.install" => ("在线安装", "Online install", "オンラインインストール"),
         "kind.hermes_install" => ("安装 Hermes", "Install Hermes", "Hermes をインストール"),
+        "kind.compact" => ("回收磁盘空间", "Reclaim disk space", "ディスク領域を解放"),
         "task.default_location" => ("WSL 默认位置", "WSL default location", "WSL 既定の場所"),
         // ---- log summary ----
         "logs.summary_first" => (
@@ -756,6 +811,18 @@ fn lookup(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localises_compact_and_new_diagnostic_messages() {
+        let shrunk = render_notice(1, "「Ubuntu」空间回收已完成：VHDX 10.00 GiB → 6.00 GiB（释放 4.00 GiB）。");
+        assert!(shrunk.contains("Reclaimed space") && shrunk.contains("freed 4.00 GiB"), "{shrunk}");
+        let sparse = render_notice(2, "「Ubuntu」已启用稀疏模式：VHDX 当前为 4.00 GiB（暂无可立即释放的空闲空间）。");
+        assert!(sparse.contains("スパース VHDX"), "{sparse}");
+        assert!(render_notice(1, "日志管理失败：disk full").contains("Log management failed: disk full"));
+        assert!(render_notice(1, "WSL 2 高级配置已保存。下次停止全部 WSL 并重新启动后生效。").contains("WSL 2 advanced settings saved."));
+        assert!(render_notice(1, "请输入大于 0 的有效磁盘容量（如 64 GiB、256GB 或 1TB）。").contains("greater than 0"));
+        assert!(render(1, "hermes.stopping_panel", &[]).contains("Stopping"));
+    }
 
     #[test]
     fn localized_results_preserve_paths_and_warnings() {

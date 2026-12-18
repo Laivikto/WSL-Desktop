@@ -16,10 +16,15 @@ jobs:
           $keys = [regex]::Matches($ui,'@tr\("((?:[^"\\]|\\.)*)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
           foreach ($lang in 'en','ja') {
               $po = Get-Content -Raw -Encoding utf8 "crates/wsl-app/translations/$lang/LC_MESSAGES/wsl-desktop.po"
+              $msgids = [regex]::Matches($po,'(?m)^msgid "(.+)"') | ForEach-Object { $_.Groups[1].Value }
+              $duplicates = $msgids | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name }
+              if ($duplicates) { throw "Duplicate $lang msgids: $duplicates" }
               $translated = [regex]::Matches($po,'(?m)^msgid "(.+)"\r?\nmsgstr ".+"') | ForEach-Object { $_.Groups[1].Value }
               $missing = $keys | Where-Object { $_ -cnotin $translated }
+              $unused = $msgids | Where-Object { $_ -cnotin $keys }
               Write-Output "$lang $($keys.Count) keys $($translated.Count) translations"
               if ($missing) { throw "Missing $lang translations for $missing" }
+              if ($unused) { throw "Unused $lang translations for $unused" }
           }
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

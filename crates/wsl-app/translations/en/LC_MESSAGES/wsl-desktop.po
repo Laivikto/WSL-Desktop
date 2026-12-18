@@ -60,9 +60,6 @@ msgstr "Restart"
 msgid "停止"
 msgstr "Stop"
 
-msgid "」会结束其中运行的进程。"
-msgstr "” will end its running processes."
-
 msgid "取消"
 msgstr "Cancel"
 
@@ -147,12 +144,6 @@ msgstr "Unregister distribution"
 msgid "确认名称与发行版名称不一致，已取消注销。"
 msgstr "The name did not match. Unregistering was canceled."
 
-msgid "注销会永久删除「"
-msgstr "Unregistering will permanently delete “"
-
-msgid "」及其全部 Linux 数据。请输入发行版名称确认："
-msgstr "” and all its Linux data. Enter the distribution name to confirm:"
-
 msgid "安装到"
 msgstr "Install to"
 
@@ -162,17 +153,8 @@ msgstr "Leave empty for WSL’s default, or enter a new directory"
 msgid "选上级…"
 msgstr "Choose parent…"
 
-msgid "下载并安装「"
-msgstr "Download and install “"
-
 msgid "将使用 WSL 默认位置。"
 msgstr "WSL’s default location will be used."
-
-msgid "将安装到 "
-msgstr "It will be installed to "
-
-msgid "（须不存在）。"
-msgstr " (must not exist yet)."
 
 msgid "加入安装队列"
 msgstr "Queue installation"
@@ -207,9 +189,6 @@ msgstr "Save resources"
 msgid "发行版磁盘 · 移动和扩容前请先备份"
 msgstr "Distribution disk · Back up before moving or expanding"
 
-msgid "已安装的发行版名称"
-msgstr "Installed distribution name"
-
 msgid "查看磁盘"
 msgstr "View disk"
 
@@ -218,9 +197,6 @@ msgstr "Open in VS Code"
 
 msgid "新的磁盘目录，例如 D:\\WSL\\Ubuntu"
 msgstr "New disk directory, e.g. D:\\WSL\\Ubuntu"
-
-msgid "选上级"
-msgstr "Choose parent"
 
 msgid "排队移动"
 msgstr "Queue move"
@@ -453,8 +429,8 @@ msgstr "Optional: restrict to one distribution"
 msgid "复制配置"
 msgstr "Copy configuration"
 
-msgid "把下面的 JSON 粘到 MCP 客户端的设置里即可接入本程序。填写发行版名称后才会提供启停工具，且只对该实例生效。"
-msgstr "Paste this JSON into the MCP client settings. Enter a distribution name to enable start and stop for that instance only."
+msgid "把下面的 JSON 粘到 MCP 客户端的设置里即可接入本程序（默认提供只读查询与诊断工具）。填写发行版名称后才会提供启停工具，且只对该实例生效。"
+msgstr "Paste this JSON into the MCP client settings (exposes read-only list and diagnostics by default). Enter a distribution name to enable start and stop for that instance only."
 
 msgid "运行日志"
 msgstr "Application logs"
@@ -528,9 +504,6 @@ msgstr "Stopped"
 msgid "状态未知"
 msgstr "Unknown"
 
-msgid "系统未识别"
-msgstr "OS not detected"
-
 msgid "未完成"
 msgstr "Failed"
 
@@ -570,14 +543,41 @@ msgstr "Affects .tar.gz only; higher levels save space but take longer"
 msgid "压缩等级"
 msgstr "Compression level"
 
-msgid "可选：自定义 Code.exe 完整路径，留空则自动查找"
-msgstr "Optional: full path to Code.exe; leave blank to auto-detect"
+msgid "编辑器"
+msgstr "Editor"
+
+msgid "可选：VS Code / Cursor / Windsurf / VSCodium / Antigravity 路径"
+msgstr "Optional: VS Code / Cursor / Windsurf / VSCodium / Antigravity path"
 
 msgid "用自定义路径打开"
 msgstr "Open with custom path"
 
-msgid "选 Code.exe…"
-msgstr "Choose Code.exe…"
+msgid "选编辑器…"
+msgstr "Choose editor…"
+
+msgid "WSL 2 高级配置 · .wslconfig"
+msgstr "WSL 2 advanced · .wslconfig"
+
+msgid "读取高级配置"
+msgstr "Read advanced"
+
+msgid "保存高级配置"
+msgstr "Save advanced"
+
+msgid "保持不变"
+msgstr "Unchanged"
+
+msgid "恢复默认"
+msgstr "Reset to default"
+
+msgid "回收空间"
+msgstr "Reclaim space"
+
+msgid "排队回收空间"
+msgstr "Queue reclaim"
+
+msgid "空间回收会先在实例内执行 fstrim，再停止实例并启用稀疏 VHDX 压缩释放空闲块。"
+msgstr "Space reclaim runs fstrim inside the distribution, stops it, and enables sparse VHDX to compact free blocks."
 
 msgid "WSL 环境诊断"
 msgstr "WSL diagnostics"

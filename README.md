@@ -16,14 +16,14 @@ If a distribution shows an unknown state, the app found its registration but cou
 
 | Area | What you can do |
 | --- | --- |
-| Distributions | Check WSL versions, running states, registered locations, and readable VHDX file sizes. Start, stop, or restart a distribution and open its terminal, Linux files, or VS Code. |
+| Distributions | Check WSL versions, running states, registered locations, and readable VHDX file sizes. Start, stop, or restart a distribution and open its terminal, Linux files, or VS Code / compatible editors (Cursor, Windsurf, VSCodium, Antigravity). |
 | Distribution catalog | Browse the official WSL catalog online, choose an install location, and track installation progress and results. |
-| Resources and storage | Configure CPU, memory, and swap shared by all WSL 2 distributions under your Windows account. Move, resize, or clone distributions and migrate a WSL 1 distribution to a new instance. |
+| Resources and storage | Configure CPU, memory, swap, and advanced WSL 2 options (`networkingMode`, `dnsTunneling`, `firewall`, `autoMemoryReclaim`, `sparseVhd`) shared under your Windows account. Move, resize, reclaim VHDX space (`fstrim` + sparse), clone distributions, and migrate a WSL 1 distribution to a new instance. |
 | Backup and restore | Export TAR or streaming-compressed TAR.GZ archives. Restore an archive to a new distribution name and folder. |
 | Task Center | Queue management jobs, review results, cancel during supported stages, and verify outcomes after an interruption. |
 | Networking and SSH | Test direct connections and system or custom proxies, configure WSL 2 automatic proxy settings, and check, start, or stop an installed Linux SSH service. |
 | Settings and logs | Choose system, light, or dark appearance. Switch between Chinese, English, and Japanese. Browse, rotate, and clean up logs. |
-| Hermes and local MCP | Manage a dedicated Hermes WSL 2 instance and its local configuration dashboard. The MCP server lists distributions by default and can grant start and stop access to a named instance. |
+| Hermes and local MCP | Manage a dedicated Hermes WSL 2 instance and its local configuration dashboard. The MCP server exposes read-only diagnostics (`wsl_list`, `wsl_environment`, `wsl_disk_info`, `wsl_config`) by default and can grant start and stop access to a named instance. |
 
 ## Requirements
 
@@ -67,10 +67,10 @@ Add the following configuration to a client that supports local stdio MCP server
 }
 ```
 
-By default the server exposes `wsl_list`. To allow start and stop operations, append `--allow-lifecycle` and the target distribution name to `args`. Listing and lifecycle operations are then scoped to that instance. Calls are recorded in the local log directory.
+By default the server exposes read-only tools: `wsl_list`, `wsl_environment`, `wsl_disk_info`, and `wsl_config`. To allow start and stop operations, append `--allow-lifecycle` and the target distribution name to `args`. Listing, disk diagnostics, and lifecycle operations are then scoped to that instance. Calls are recorded in the local log directory.
 
 ## Verification status
 
-Testing on Windows x64 covered building the app, listing WSL distributions, installing Hermes in a dedicated WSL 2 instance, and checking the local dashboard's HTTP response. Testing is still pending for model responses from the dashboard, ARM64, read-only USB drives, moving distributions between drives, and recovery after large-file operations are interrupted. Some background messages still need English and Japanese translations.
+Windows x64 GitHub Actions CI runs translation validation, workspace unit tests, `clippy -D warnings`, and release builds on every push. Local Windows x64 testing covered building the app, listing WSL distributions, installing Hermes in a dedicated WSL 2 instance, and checking the local dashboard's HTTP response. Testing is still pending for model responses from the dashboard, ARM64, read-only USB drives, moving distributions between drives, and recovery after large-file operations are interrupted.
 
 When opening an issue, include your Windows version, the output of `wsl --version`, steps to reproduce the problem, and relevant logs with personal paths and credentials removed.

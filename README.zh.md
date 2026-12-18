@@ -16,14 +16,14 @@ WSL Desktop 是面向 Windows 11 的 WSL 可视化管理工具，使用 Rust 和
 
 | 模块 | 可以做什么 |
 | --- | --- |
-| 发行版 | 查看 WSL 版本、运行状态、注册目录和可读取的 VHDX 文件大小。启动、停止、重启，打开终端、Linux 文件或 VS Code。 |
+| 发行版 | 查看 WSL 版本、运行状态、注册目录和可读取的 VHDX 文件大小。启动、停止、重启，打开终端、Linux 文件或 VS Code 及兼容编辑器（Cursor、Windsurf、VSCodium、Antigravity）。 |
 | 发行版目录 | 浏览 WSL 官方在线目录，选择安装位置，查看安装进度和任务结果。 |
-| 资源与磁盘 | 配置当前 Windows 用户下所有 WSL 2 实例共享的 CPU、内存和交换空间。移动、扩容、克隆，以及将 WSL 1 搬迁到新实例。 |
+| 资源与磁盘 | 配置当前 Windows 账户下 WSL 2 实例共享的 CPU、内存、交换空间以及高级选项（`networkingMode`、`dnsTunneling`、`firewall`、`autoMemoryReclaim`、`sparseVhd`）。支持移动、扩容、VHDX 空间回收（`fstrim` + 稀疏压缩）、克隆及 WSL 1 搬迁。 |
 | 备份与还原 | 导出 TAR 或流式压缩的 TAR.GZ，从归档还原到新名称和新目录。 |
 | 任务中心 | 排队执行管理任务、查看结果、在受支持阶段取消操作，以及核对中断后可能已经生效的结果。 |
 | 网络与 SSH | 测试直连、系统代理或自定义代理，编辑 WSL 2 自动代理设置，查询和切换已安装的 Linux SSH 服务。 |
 | 设置与日志 | 跟随系统、浅色和深色主题，中英日界面，日志分页、轮转和清理。 |
-| Hermes 与本地 MCP | 管理专用 Hermes WSL 2 实例及本机配置面板。MCP 默认仅列出发行版，可显式授权指定实例的启停。 |
+| Hermes 与本地 MCP | 管理专用 Hermes WSL 2 实例及本机配置面板。MCP 默认提供只读诊断工具（`wsl_list`、`wsl_environment`、`wsl_disk_info`、`wsl_config`），可显式授权指定实例的启停。 |
 
 ## 运行条件
 
@@ -67,10 +67,10 @@ cargo build --release --locked
 }
 ```
 
-默认只提供 `wsl_list`。需要启停时可显式追加 `--allow-lifecycle` 和目标发行版名称。该模式会把读取与启停范围限定到该实例。调用记录写入本地日志目录。
+默认提供只读工具：`wsl_list`、`wsl_environment`、`wsl_disk_info` 和 `wsl_config`。需要启停时可显式追加 `--allow-lifecycle` 和目标发行版名称。该模式会把读取、磁盘诊断与启停范围限定到该实例。调用记录写入本地日志目录。
 
 ## 验证状态
 
-本机已验证 Windows x64 构建、WSL 发行版读取，以及独立 WSL 2 实例中的 Hermes 安装和本机面板 HTTP 响应。Hermes 面板按钮到真实模型回复、ARM64、只读 U 盘、跨盘迁移和大文件中断恢复仍待完整实机验收。部分后台提示仍在补齐英日文。
+Windows x64 的 GitHub Actions CI 在每次推送时自动执行翻译检查、全仓单元测试、`clippy -D warnings` 和 Release 构建。本机已验证 Windows x64 构建、WSL 发行版读取，以及独立 WSL 2 实例中的 Hermes 安装和本机面板 HTTP 响应。Hermes 面板按钮到真实模型回复、ARM64、只读 U 盘、跨盘迁移和大文件中断恢复仍待完整实机验收。
 
 提交问题时请附上 Windows 版本、`wsl --version`、复现步骤和已去除个人路径、凭据的相关日志。

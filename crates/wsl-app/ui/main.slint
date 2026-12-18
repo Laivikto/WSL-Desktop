@@ -223,11 +223,18 @@ export component Dashboard inherits Window {
     in-out property <string> mem-value;
     in-out property <string> swap-value;
     in-out property <string> disk-capacity;
+    in-out property <int> wsl2-networking-index: 0;
+    in-out property <int> wsl2-dns-index: 0;
+    in-out property <int> wsl2-firewall-index: 0;
+    in-out property <int> wsl2-reclaim-index: 0;
+    in-out property <int> wsl2-sparse-index: 0;
     in-out property <Localized> home-notice-text;
     out property <string> home-notice: root.localize(root.home-notice-text);
     in-out property <bool> home-error;
     in-out property <bool> home-loading;
     pure callback size-preview(string) -> string;
+    property <string> mem-preview: root.size-preview(root.mem-value);
+    property <string> swap-preview: root.size-preview(root.swap-value);
     pure callback same-name(string, string) -> bool;
     public pure function available(name: string) -> bool {
         return !(root.hermes-busy && root.same-name(name, "Hermes-Agent"))
@@ -280,6 +287,8 @@ export component Dashboard inherits Window {
     callback cleanup-logs();
     callback proxy-action(int);
     callback manage(int, string, string, string, string);
+    callback read-wsl2-advanced();
+    callback save-wsl2-advanced(int, int, int, int, int);
     callback pick-path(int, string);
     callback cancel-management();
     callback refresh-tasks();
@@ -869,9 +878,51 @@ export component Dashboard inherits Window {
                             Button { text: @tr("保存资源设置"); enabled: root.available(""); clicked => { root.manage(1, "", cpu.text, mem.text, swap.text); } }
                         }
                         Text { text: @tr("留空保留原设置，输入 default 恢复默认。容量默认 GiB，支持 MB 和 TB，小数向上取整到 MiB。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
-                        if root.size-preview(root.mem-value) != "" || root.size-preview(root.swap-value) != "" : Text {
-                            text: "memory = " + root.size-preview(root.mem-value) + "     swap = " + root.size-preview(root.swap-value);
+                        if root.mem-preview != "" || root.swap-preview != "" : Text {
+                            text: (root.mem-preview != "" ? "memory = " + root.mem-preview : "")
+                                + (root.mem-preview != "" && root.swap-preview != "" ? "     " : "")
+                                + (root.swap-preview != "" ? "swap = " + root.swap-preview : "");
                             color: root.muted; font-size: 12px;
+                        }
+                        Rectangle {
+                            background: root.card; border-width: 1px; border-color: root.edge; border-radius: 10px;
+                            VerticalLayout {
+                                padding: 12px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: @tr("WSL 2 高级配置 · .wslconfig"); color: root.ink; font-size: 14px; font-weight: 650; vertical-alignment: center; horizontal-stretch: 1; }
+                                    Button { text: @tr("读取高级配置"); enabled: root.available(""); clicked => { root.read-wsl2-advanced(); } }
+                                    Button { text: @tr("保存高级配置"); enabled: root.available(""); clicked => { root.save-wsl2-advanced(root.wsl2-networking-index, root.wsl2-dns-index, root.wsl2-firewall-index, root.wsl2-reclaim-index, root.wsl2-sparse-index); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Text { text: "networkingMode"; color: root.muted; font-size: 11px; }
+                                        ComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "nat", "mirrored"]; current-index <=> root.wsl2-networking-index; enabled: root.available(""); }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Text { text: "dnsTunneling"; color: root.muted; font-size: 11px; }
+                                        ComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; current-index <=> root.wsl2-dns-index; enabled: root.available(""); }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Text { text: "firewall"; color: root.muted; font-size: 11px; }
+                                        ComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; current-index <=> root.wsl2-firewall-index; enabled: root.available(""); }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Text { text: "autoMemoryReclaim"; color: root.muted; font-size: 11px; }
+                                        ComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "disabled", "gradual", "dropcache"]; current-index <=> root.wsl2-reclaim-index; enabled: root.available(""); }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Text { text: "sparseVhd"; color: root.muted; font-size: 11px; }
+                                        ComboBox { model: [@tr("保持不变"), @tr("恢复默认"), "true", "false"]; current-index <=> root.wsl2-sparse-index; enabled: root.available(""); }
+                                    }
+                                }
+                            }
                         }
                         Text { text: @tr("发行版磁盘 · 移动和扩容前请先备份"); color: root.ink; font-size: 15px; font-weight: 650; }
                         HorizontalLayout {
@@ -901,13 +952,13 @@ export component Dashboard inherits Window {
                         }
                         HorizontalLayout {
                             spacing: 8px;
-                            Text { text: "Code.exe"; color: root.muted; font-size: 12px; vertical-alignment: center; }
+                            Text { text: @tr("编辑器"); color: root.muted; font-size: 12px; vertical-alignment: center; }
                             LineEdit {
                                 text <=> root.vscode-path;
                                 horizontal-stretch: 1;
-                                placeholder-text: @tr("可选：自定义 Code.exe 完整路径，留空则自动查找");
+                                placeholder-text: @tr("可选：VS Code / Cursor / Windsurf / VSCodium / Antigravity 路径");
                             }
-                            Button { text: @tr("选 Code.exe…"); enabled: !root.light-busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
+                            Button { text: @tr("选编辑器…"); enabled: !root.light-busy && !root.path-dialog-open; clicked => { root.pick-path(6, root.vscode-path); } }
                             Button {
                                 text: @tr("用自定义路径打开");
                                 enabled: root.available(root.management-name) && root.vscode-path != "" && root.management-name != "";
@@ -921,6 +972,11 @@ export component Dashboard inherits Window {
                             Button { text: root.management-active ? @tr("排队移动") : @tr("移动已停止的实例"); enabled: root.can-queue && root.management-name != "" && target.text != ""; clicked => { root.manage(3, root.management-name, target.text, "", ""); } }
                             size := LineEdit { text <=> root.disk-capacity; width: 110px; placeholder-text: @tr("新容量 GiB"); }
                             Button { text: root.management-active ? @tr("排队扩容") : @tr("扩容"); enabled: root.can-queue && root.management-name != "" && size.text != ""; clicked => { root.manage(4, root.management-name, size.text, "", ""); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: @tr("空间回收会先在实例内执行 fstrim，再停止实例并启用稀疏 VHDX 压缩释放空闲块。"); color: root.muted; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; font-size: 12px; }
+                            Button { text: root.management-active ? @tr("排队回收空间") : @tr("回收空间"); enabled: root.can-queue && root.management-name != ""; clicked => { root.manage(16, root.management-name, "", "", ""); } }
                         }
                         Text { text: @tr("备份、还原与克隆"); color: root.ink; font-size: 15px; font-weight: 650; }
                         Text { text: @tr("克隆保留源实例。支持时优先复制 WSL 2 虚拟磁盘，其余实例使用 TAR。"); color: root.muted; wrap: word-wrap; font-size: 12px; }
@@ -1278,7 +1334,7 @@ export component Dashboard inherits Window {
                             Button { text: @tr("复制配置"); height: 34px; enabled: root.mcp-config != ""; clicked => { root.copy-mcp-config(root.mcp-config); } }
                         }
                         Text {
-                            text: @tr("把下面的 JSON 粘到 MCP 客户端的设置里即可接入本程序。填写发行版名称后才会提供启停工具，且只对该实例生效。");
+                            text: @tr("把下面的 JSON 粘到 MCP 客户端的设置里即可接入本程序（默认提供只读查询与诊断工具）。填写发行版名称后才会提供启停工具，且只对该实例生效。");
                             color: root.muted; wrap: word-wrap; font-size: 12px;
                         }
                         Rectangle {
