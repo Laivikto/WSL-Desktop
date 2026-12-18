@@ -29,3 +29,90 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --release --locked
+      - name: Stage release binary
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw -Encoding utf8 crates/wsl-app/Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+              throw "Unable to read package version from crates/wsl-app/Cargo.toml"
+          }
+          $pkgVersion = $Matches[1]
+          $expectedTag = "v$pkgVersion"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+              throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml version $pkgVersion (expected $expectedTag)"
+          }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -Path target/release/wsl-desktop.exe -Destination dist/WSL-Desktop.exe -Force
+      - name: Upload release binary
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: wsl-desktop-release
+          path: dist/WSL-Desktop.exe
+          retention-days: 1
+
+  release:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Download release binary
+        uses: actions/download-artifact@v8
+        with:
+          name: wsl-desktop-release
+          path: dist
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $tag = $env:GITHUB_REF_NAME
+          $exe = Get-ChildItem -Path dist -Filter WSL-Desktop.exe -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { throw "Missing WSL-Desktop.exe artifact" }
+
+          $sha256 = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLowerInvariant()
+          $prevTag = (git describe --tags --abbrev=0 "$tag^" 2>$null | Out-String).Trim()
+          $global:LASTEXITCODE = 0
+          if ($prevTag) {
+              $commits = @(git -c i18n.logOutputEncoding=utf-8 log "$prevTag..$tag" --pretty=format:"- %s (%h)")
+          } else {
+              $commits = @(git -c i18n.logOutputEncoding=utf-8 log -1 "$tag" --pretty=format:"- %s (%h)")
+          }
+          $changes = if ($commits.Count -gt 0) { $commits -join "`n" } else { "- Release $tag" }
+
+          $tick = [char]96
+          $notesPath = Join-Path dist "release-notes.md"
+          $notes = @(
+              "## Windows x64"
+              "下载下方的 **WSL-Desktop.exe**，退出旧版后替换原程序即可。请保留原目录中的配置、任务记录和发行版文件。"
+              ""
+              "### 本次更新"
+              $changes
+              ""
+              "### SHA-256"
+              "${tick}${sha256}${tick}"
+          ) -join "`n"
+          Set-Content -Path $notesPath -Value $notes -Encoding utf8NoBOM
+
+          $title = "WSL Desktop $tag"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+              gh release edit $tag --title $title --notes-file $notesPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              gh release upload $tag $exe --clobber
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+              $global:LASTEXITCODE = 0
+              gh release create $tag $exe --title $title --notes-file $notesPath --verify-tag
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
