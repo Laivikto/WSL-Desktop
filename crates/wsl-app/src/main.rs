@@ -9,6 +9,15 @@ use ui_bind::NoticeSlot;
 
 slint::include_modules!();
 
+fn disk_warnings(rows: &[wsl_core::Distribution]) -> Vec<Notice> {
+    rows.iter().filter(|row| row.vhdx_bytes.unwrap_or(0) == 0).filter_map(|row| {
+        let path = row.vhdx_path()?;
+        Some(Notice::key("distro.disk_unavailable", &[
+            ("name", &row.name), ("path", &path.to_string_lossy()),
+        ]))
+    }).collect()
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
         std::process::exit(match mcp::serve() {
@@ -38,6 +47,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let log_dir = platform::data_dir().join("logs");
         match report {
             Ok(rows) => {
+                let warnings = disk_warnings(&rows);
+                if !warnings.is_empty() {
+                    platform::append_log(&log_dir, &Notice::Composite(warnings).render_current());
+                    std::process::exit(1);
+                }
                 let known = rows.iter().filter(|row| row.running.is_some()).count();
                 platform::append_log(
                     &log_dir,
@@ -215,6 +229,31 @@ mod tests {
     };
 
     #[test]
+    fn disk_checks_distinguish_missing_storage_from_unknown_metadata() {
+        let mut row = wsl_core::Distribution {
+            name: "Study".into(), version: Some(2), running: Some(false),
+            default: false, base_path: Some("E:/WSL/Study".into()), vhd_file_name: None,
+            vhdx_bytes: None, vhdx_allocated_bytes: None,
+        };
+        let warnings = || disk_warnings(std::slice::from_ref(&row));
+        for lang in 0..3 {
+            let text = warnings()[0].render(lang);
+            assert!(text.contains("Study") && text.contains("ext4.vhdx"));
+        }
+        row.vhd_file_name = Some("custom.vhdx".into());
+        row.vhdx_bytes = Some(0);
+        assert!(disk_warnings(std::slice::from_ref(&row))[0].render(1).contains("custom.vhdx"));
+        row.vhdx_bytes = Some(8192);
+        assert!(disk_warnings(std::slice::from_ref(&row)).is_empty());
+        row.vhdx_bytes = None;
+        row.version = Some(1);
+        assert!(disk_warnings(std::slice::from_ref(&row)).is_empty());
+        row.version = Some(2);
+        row.base_path = None;
+        assert!(disk_warnings(&[row]).is_empty());
+    }
+
+    #[test]
     fn dashboard_keeps_feedback_selection_and_stable_combos_across_languages() {
         use slint::platform::{software_renderer::MinimalSoftwareWindow, Platform, WindowAdapter};
         struct Headless;
@@ -271,6 +310,31 @@ mod tests {
         ui_bind::apply_language(&ui, 0).unwrap();
         notices.borrow_mut().reapply_all(&ui);
         assert!(ui.get_home_notice().contains("已保存"));
+
+        // A registry fallback must preserve both the query failure and disk diagnostics.
+        let rows = std::sync::Arc::default();
+        let model = Rc::new(slint::VecModel::default());
+        let initialized = Rc::new(Cell::new(false));
+        let fallback = vec![wsl_core::Distribution {
+            name: "Study".into(), version: Some(2), running: None, default: true,
+            base_path: Some("E:/WSL/Study".into()), vhd_file_name: None,
+            vhdx_bytes: None, vhdx_allocated_bytes: None,
+        }];
+        let warnings = disk_warnings(&fallback);
+        ui_bind::apply_refresh_result(
+            &ui, &rows, &model, &initialized, &Default::default(),
+            Err("Wsl/E_ACCESSDENIED".into()), None, Some(fallback), warnings,
+            &mut notices.borrow_mut(),
+        );
+        assert!(ui.get_failed());
+        assert!(ui.get_message().contains("Wsl/E_ACCESSDENIED"));
+        assert!(ui.get_message().contains("ext4.vhdx"));
+        assert_eq!(rows.lock().unwrap().len(), 1);
+        ui_bind::apply_refresh_result(
+            &ui, &rows, &model, &initialized, &Default::default(),
+            Ok(Vec::new()), None, None, Vec::new(), &mut notices.borrow_mut(),
+        );
+        assert!(!ui.get_failed());
         assert_eq!(ui.get_wsl2_networking_index(), 3);
         assert_eq!(ui.get_wsl2_reclaim_index(), 4);
         assert_eq!(ui.get_proxy_mode(), 2);

@@ -571,6 +571,7 @@ mod tests {
             running: Some(false),
             default: false,
             base_path: Some(dir.path().to_string_lossy().into_owned()),
+            vhd_file_name: None,
             vhdx_bytes: Some(8192),
             vhdx_allocated_bytes: Some(size.allocated_bytes),
         };

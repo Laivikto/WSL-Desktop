@@ -796,6 +796,12 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
     ),
     ("dialog.save_backup", "保存 WSL 备份", "Save a WSL backup", "WSL バックアップを保存"),
     (
+        "distro.disk_unavailable",
+        "「{name}」的虚拟磁盘不存在、为空或无法读取。请检查路径，请勿注销发行版：{path}",
+        "The virtual disk for {name} is missing, empty or inaccessible. Check this path before unregistering anything: {path}",
+        "「{name}」の仮想ディスクが存在しないか、空または読み取り不能です。登録を解除せずにパスを確認してください：{path}",
+    ),
+    (
         "distro.made_default",
         "「{target}」已设为默认发行版。直接运行 wsl 将进入该实例。",
         "“{target}” is now the default distribution. Running wsl enters it directly.",

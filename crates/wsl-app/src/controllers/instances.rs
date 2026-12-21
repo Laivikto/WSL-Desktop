@@ -82,9 +82,17 @@ pub fn wire(ctx: &Rc<AppContext>) -> slint::Timer {
                     let target = if expected { "启动" } else { "停止" };
                     Some(format!("暂时无法确认「{name}」是否已{target}。请刷新查看实时状态。"))
                 });
+                let fallback = if result.as_ref().is_err_and(|e| e.contains("/E_ACCESSDENIED")) {
+                    wsl_core::registered_only().ok().filter(|rows| !rows.is_empty())
+                } else {
+                    None
+                };
+                let warnings = result.as_ref().ok().or(fallback.as_ref())
+                    .map(|rows| crate::disk_warnings(rows)).unwrap_or_default();
                 let status = match (&result, &action_error) {
                     (_, Some(_)) => "发行版操作失败",
                     (Err(_), _) => "发行版查询失败",
+                    (Ok(_), _) if !warnings.is_empty() => "发行版虚拟磁盘不可用",
                     (Ok(_), _) => "发行版状态已刷新",
                 };
                 if !automatic || result.is_err() {
@@ -92,11 +100,9 @@ pub fn wire(ctx: &Rc<AppContext>) -> slint::Timer {
                         platform::append_log(&log.join("logs"), &error);
                     }
                 }
-                let fallback = if result.as_ref().is_err_and(|e| e.contains("/E_ACCESSDENIED")) {
-                    wsl_core::registered_only().ok().filter(|rows| !rows.is_empty())
-                } else {
-                    None
-                };
+                for warning in &warnings {
+                    let _ = logging::append_level(&log, logging::Level::Warn, &warning.render_current());
+                }
                 if fallback.is_some() {
                     if let Err(error) = &result {
                         let _ = logging::append_level(&log, logging::Level::Warn, error);
@@ -114,6 +120,7 @@ pub fn wire(ctx: &Rc<AppContext>) -> slint::Timer {
                         result,
                         action_error,
                         fallback,
+                        warnings,
                         &mut notices,
                     );
                     drop(notices);

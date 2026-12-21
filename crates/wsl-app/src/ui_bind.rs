@@ -111,6 +111,7 @@ pub fn apply_refresh_result(
     result: Result<Vec<Distribution>, String>,
     action_error: Option<String>,
     fallback: Option<Vec<Distribution>>,
+    mut warnings: Vec<Notice>,
     notices: &mut NoticeStore,
 ) {
     let app = window.global::<AppState>();
@@ -125,13 +126,6 @@ pub fn apply_refresh_result(
             Ok(list) => {
                 if *current != list {
                     *current = list;
-                    changed = true;
-                }
-            }
-            Err(_) if fallback.is_some() && issue.is_none() => {
-                let fb = fallback.unwrap();
-                if *current != fb {
-                    *current = fb;
                     changed = true;
                 }
             }
@@ -172,10 +166,12 @@ pub fn apply_refresh_result(
             rows_initialized.set(true);
         }
     }
-    window.set_failed(issue.is_some());
     if let Some(error) = issue {
-        window.set_failed(true);
-        notices.set(window, NoticeSlot::Message, Notice::raw(&error));
+        warnings.insert(0, Notice::raw(&error));
+    }
+    window.set_failed(!warnings.is_empty());
+    if !warnings.is_empty() {
+        notices.set(window, NoticeSlot::Message, Notice::Composite(warnings));
     }
 }
 

@@ -20,6 +20,7 @@ pub struct Distribution {
     pub running: Option<bool>,
     pub default: bool,
     pub base_path: Option<String>,
+    pub vhd_file_name: Option<String>,
     /// VHDX file length on Windows, distinct from Linux filesystem capacity.
     pub vhdx_bytes: Option<u64>,
     /// Physical bytes allocated on disk for `ext4.vhdx` (differs from `vhdx_bytes` for sparse disks).
@@ -566,7 +567,8 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
             let n = u32::from_le_bytes(bytes.try_into().ok()?);
             u8::try_from(n).ok().filter(|v| matches!(v, 1 | 2))
         });
-        rows.push(Distribution { name, version, running: None, base_path: string(&key, "BasePath"), vhdx_bytes: None,
+        rows.push(Distribution { name, version, running: None, base_path: string(&key, "BasePath"),
+            vhd_file_name: string(&key, "VhdFileName"), vhdx_bytes: None,
             vhdx_allocated_bytes: None,
             default: default.as_ref().is_some_and(|d| d.eq_ignore_ascii_case(&id)) });
     }
@@ -577,7 +579,7 @@ fn registered_from_registry() -> Result<Vec<Distribution>, String> {
 pub fn registered_only() -> Result<Vec<Distribution>, String> {
     registered_from_registry().map(|mut rows| {
         for row in &mut rows {
-            let (logical, allocated) = disk_file_sizes(row.version, row.base_path.as_deref());
+            let (logical, allocated) = disk_file_sizes(row);
             row.vhdx_bytes = logical;
             row.vhdx_allocated_bytes = allocated;
         }
@@ -585,10 +587,17 @@ pub fn registered_only() -> Result<Vec<Distribution>, String> {
     })
 }
 
-fn disk_file_sizes(version: Option<u8>, base_path: Option<&str>) -> (Option<u64>, Option<u64>) {
-    if version != Some(2) { return (None, None); }
-    let Some(base_path) = base_path else { return (None, None); };
-    let file = PathBuf::from(base_path).join("ext4.vhdx");
+impl Distribution {
+    pub fn vhdx_path(&self) -> Option<PathBuf> {
+        if self.version != Some(2) { return None; }
+        let base = self.base_path.as_deref().filter(|s| !s.is_empty())?;
+        let name = self.vhd_file_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("ext4.vhdx");
+        Some(PathBuf::from(base).join(name))
+    }
+}
+
+fn disk_file_sizes(row: &Distribution) -> (Option<u64>, Option<u64>) {
+    let Some(file) = row.vhdx_path() else { return (None, None); };
     match vhdx_sizes(&file) {
         Some(sizes) => (Some(sizes.logical_bytes), Some(sizes.allocated_bytes)),
         None => (None, None),
@@ -639,7 +648,7 @@ pub fn distributions() -> Result<Vec<Distribution>, String> {
                     row.version = version;
                     if is_default { row.default = true; }
                 }
-                let (vhdx_bytes, vhdx_allocated_bytes) = disk_file_sizes(row.version, row.base_path.as_deref());
+                let (vhdx_bytes, vhdx_allocated_bytes) = disk_file_sizes(row);
                 row.vhdx_bytes = vhdx_bytes;
                 row.vhdx_allocated_bytes = vhdx_allocated_bytes;
                 row.running = running.as_ref().map(|list| names(list).any(|line| line.eq_ignore_ascii_case(&row.name)));
@@ -668,16 +677,18 @@ pub fn distributions() -> Result<Vec<Distribution>, String> {
         let entry = metadata.iter().find(|row| row.name.eq_ignore_ascii_case(name));
         let version = version.or_else(|| entry.and_then(|row| row.version));
         let base_path = entry.and_then(|row| row.base_path.clone());
-        let (vhdx_bytes, vhdx_allocated_bytes) = disk_file_sizes(version, base_path.as_deref());
-        Distribution {
+        let mut row = Distribution {
             name: name.into(),
             version,
             default: if verbose.is_empty() { entry.is_some_and(|row| row.default) } else { default },
             base_path,
-            vhdx_bytes,
-            vhdx_allocated_bytes,
+            vhd_file_name: entry.and_then(|row| row.vhd_file_name.clone()),
+            vhdx_bytes: None,
+            vhdx_allocated_bytes: None,
             running: running.as_ref().map(|list| names(list).any(|line| line.eq_ignore_ascii_case(name))),
-        }
+        };
+        (row.vhdx_bytes, row.vhdx_allocated_bytes) = disk_file_sizes(&row);
+        row
     }).collect())
 }
 
