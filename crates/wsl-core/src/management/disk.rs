@@ -291,7 +291,7 @@ try {
     ps_bytes.extend_from_slice(ps_script.as_bytes());
     fs::write(&script_file, ps_bytes).map_err(io_error)?;
 
-    let exit_code = if is_process_elevated() {
+    let exit_code = if process_elevation() == Some(true) {
         use std::os::windows::process::CommandExt;
         let output = std::process::Command::new(super::super::system_program("powershell.exe"))
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
@@ -340,14 +340,14 @@ impl Drop for HandleGuard {
 }
 
 #[cfg(windows)]
-fn is_process_elevated() -> bool {
+pub fn process_elevation() -> Option<bool> {
     use windows_sys::Win32::{
         Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     let mut token = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return false;
+        return None;
     }
     let _guard = HandleGuard(token);
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -361,7 +361,7 @@ fn is_process_elevated() -> bool {
             &mut returned,
         )
     };
-    ok != 0 && elevation.TokenIsElevated != 0
+    (ok != 0).then_some(elevation.TokenIsElevated != 0)
 }
 
 #[cfg(windows)]

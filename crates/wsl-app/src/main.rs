@@ -110,6 +110,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let _ = ui_bind::apply_language(&ui, 0);
     }
 
+    // Never start background jobs, open the queue or query WSL before consent.
+    #[cfg(windows)]
+    if !permissions::prepare(&ui)? {
+        return Ok(());
+    }
+
     let ctx = AppContext::new(&ui, data.clone(), preferences, app_prefs);
     controllers::install_ui_context(&ctx);
     ui.set_distros(ModelRc::from(ctx.distro_model.clone()));
@@ -206,6 +212,8 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 mod controllers;
+#[cfg(windows)]
+mod permissions;
 mod hermes_dashboard;
 mod i18n;
 mod journal;

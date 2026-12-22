@@ -46,6 +46,10 @@ export enum TaskKind {
 }
 
 export global AppState {
+    in property <int> access-level: -1;
+    in property <int> startup-mode;
+    in property <bool> mode-save-failed;
+    callback reset-startup-mode();
     in-out property <int> language-index;
     in-out property <bool> busy;
     in-out property <bool> light-busy;

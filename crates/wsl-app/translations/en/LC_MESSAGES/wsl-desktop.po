@@ -664,3 +664,57 @@ msgstr "No distributions installed"
 
 msgid "没有匹配的发行版"
 msgstr "No matching distributions"
+
+msgid "是否以管理员身份运行？"
+msgstr "Run as administrator?"
+
+msgid "日常操作建议使用普通权限。管理员权限可用于磁盘管理，也会让整个程序获得更高的系统访问权限。"
+msgstr "Standard access is recommended for everyday use. Administrator access enables disk management and gives the entire app greater control over your system."
+
+msgid "已取消 Windows 授权。可以使用普通权限继续。"
+msgstr "Windows approval was cancelled. You can continue with standard access."
+
+msgid "无法获得管理员权限。请重试或使用当前权限。"
+msgstr "Could not obtain administrator access. Retry or use current access."
+
+msgid "无法确认当前权限，程序不会自动请求管理员权限。"
+msgstr "Access level unknown. The app will not request elevation automatically."
+
+msgid "记住我的选择"
+msgstr "Remember my choice"
+
+msgid "仍需 Windows 授权，可在设置中重置。"
+msgstr "Windows approval still applies. Reset in Settings."
+
+msgid "以管理员身份运行"
+msgstr "Run as administrator"
+
+msgid "使用当前权限"
+msgstr "Use current access"
+
+msgid "普通权限运行"
+msgstr "Run as standard user"
+
+msgid "管理员权限"
+msgstr "Administrator"
+
+msgid "普通权限"
+msgstr "Standard"
+
+msgid "权限未知"
+msgstr "Access unknown"
+
+msgid "启动权限"
+msgstr "Startup access"
+
+msgid "启动时请求管理员权限"
+msgstr "Request administrator access on startup"
+
+msgid "每次询问"
+msgstr "Ask every time"
+
+msgid "恢复每次询问"
+msgstr "Reset to ask every time"
+
+msgid "启动权限设置未保存，请检查当前账户的本地应用数据目录。"
+msgstr "Could not save your startup preference. Check your local app data folder."

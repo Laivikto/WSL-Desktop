@@ -5505,7 +5505,7 @@ dependencies = [
 
 [[package]]
 name = "wsl-desktop"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "chrono",
  "percent-encoding",

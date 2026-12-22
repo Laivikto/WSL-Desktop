@@ -53,6 +53,22 @@ export component SettingsPage inherits ScrollView {
         padding-right: 8px;
         spacing: 12px;
 
+        HorizontalLayout {
+            spacing: 12px;
+            Text { text: @tr("启动权限"); font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+            Text {
+                text: AppState.startup-mode == 2 ? @tr("启动时请求管理员权限")
+                    : AppState.startup-mode == 1 ? @tr("普通权限运行") : @tr("每次询问");
+                color: Theme.muted; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap;
+            }
+            Button {
+                text: @tr("恢复每次询问"); enabled: AppState.startup-mode != 0 || AppState.mode-save-failed;
+                clicked => { AppState.reset-startup-mode(); }
+            }
+        }
+        if AppState.mode-save-failed : Text {
+            text: @tr("启动权限设置未保存，请检查当前账户的本地应用数据目录。"); color: Theme.danger; wrap: word-wrap;
+        }
         if root.temporary-data-path != "" : Text {
             text: @tr("程序目录不可写，设置和日志使用临时目录。") + "\n" + root.temporary-data-path;
             color: Theme.warn; font-size: 12px; wrap: word-wrap;

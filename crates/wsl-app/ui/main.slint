@@ -1,4 +1,4 @@
-﻿import { Button, LineEdit } from "std-widgets.slint";
+﻿import { Button, LineEdit, CheckBox } from "std-widgets.slint";
 import { QuietControl } from "components.slint";
 import { CatalogPage } from "pages/catalog.slint";
 import { InstancesPage } from "pages/instances.slint";
@@ -11,6 +11,69 @@ import {
 } from "types.slint";
 
 export { AppState, CatalogRow, DistroRow, TaskKind, TaskRow, Theme }
+
+export component AccessPrompt inherits Window {
+    title: "WSL Desktop";
+    icon: @image-url("../assets/wsl.png");
+    width: 548px;
+    preferred-height: 276px;
+    background: Theme.card;
+    in-out property <bool> dark <=> Theme.dark;
+    in property <int> problem;
+    in property <bool> requesting;
+    in property <bool> unknown;
+    callback choose(bool, bool);
+    callback cancel();
+
+    VerticalLayout {
+        padding: 24px; spacing: 14px;
+        HorizontalLayout {
+            spacing: 14px;
+            Image { source: @image-url("../assets/wsl.png"); width: 42px; height: 42px; image-fit: contain; }
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "WSL Desktop"; color: Theme.accent; font-size: 13px; font-weight: 600; }
+                Text {
+                    text: @tr("是否以管理员身份运行？"); color: Theme.ink;
+                    font-size: 21px; font-weight: 700; wrap: word-wrap;
+                }
+            }
+        }
+        Text {
+            text: @tr("日常操作建议使用普通权限。管理员权限可用于磁盘管理，也会让整个程序获得更高的系统访问权限。");
+            color: Theme.ink; wrap: word-wrap; font-size: 14px;
+        }
+        if root.problem != 0 || root.unknown : Text {
+            text: root.problem == 1 ? @tr("已取消 Windows 授权。可以使用普通权限继续。")
+                : root.problem == 2 ? @tr("无法获得管理员权限。请重试或使用当前权限。")
+                : @tr("无法确认当前权限，程序不会自动请求管理员权限。");
+            color: Theme.warn; wrap: word-wrap; font-size: 13px;
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            remember := CheckBox { text: @tr("记住我的选择"); enabled: !root.requesting; }
+            Text {
+                text: @tr("仍需 Windows 授权，可在设置中重置。");
+                wrap: word-wrap; color: Theme.muted; font-size: 12px;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.edge; }
+        HorizontalLayout {
+            alignment: LayoutAlignment.end; spacing: 10px;
+            Button { text: @tr("取消"); enabled: !root.requesting; clicked => { root.cancel(); } }
+            Button {
+                text: @tr("以管理员身份运行"); enabled: !root.requesting;
+                clicked => { root.choose(true, remember.checked); }
+            }
+            Button {
+                text: root.unknown ? @tr("使用当前权限") : @tr("普通权限运行");
+                enabled: !root.requesting; primary: true;
+                clicked => { root.choose(false, remember.checked); }
+            }
+        }
+    }
+}
 
 export component Dashboard inherits Window {
     in property <string> app-version;
@@ -252,7 +315,7 @@ export component Dashboard inherits Window {
                                 : root.distros.length == 0 ? @tr("没有符合搜索条件的发行版。")
                                 : root.unknown-count > 0 ? @tr("{} 个发行版  ·  {} 个状态未知", root.distro-count, root.unknown-count)
                                 : @tr("{} 个发行版  ·  {} 个运行中", root.distro-count, root.running-count);
-                            color: Theme.muted; font-size: 12px;
+                            color: Theme.muted; font-size: 12px; overflow: elide;
                         }
                     }
                     if root.page == 1 : Button {
@@ -270,6 +333,16 @@ export component Dashboard inherits Window {
                         clicked => { root.refresh(); }
                     }
                     if root.page == 4 : Button { text: @tr("刷新记录"); height: 36px; clicked => { root.refresh-tasks(); } }
+                    Rectangle {
+                        width: access-label.preferred-width + 24px; height: 28px;
+                        border-radius: 14px; background: Theme.card; border-width: 1px; border-color: Theme.edge;
+                        access-label := Text {
+                            text: AppState.access-level == 1 ? @tr("管理员权限")
+                                : AppState.access-level == 0 ? @tr("普通权限") : @tr("权限未知");
+                            color: AppState.access-level == 0 ? Theme.accent : Theme.warn;
+                            font-size: 12px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
                 }
 
                 if root.page == 0 : InstancesPage {

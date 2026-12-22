@@ -7,6 +7,8 @@ use managed_child::{AutoResetEvent, StreamWait};
 mod archive;
 pub mod hermes;
 pub use archive::{TaskProgress, TaskReporter};
+#[cfg(windows)]
+pub use management::disk::process_elevation;
 pub use management::{
     detected_editors, disk_snapshot, disk_snapshot_for, editor_display_name, format_bytes,
     format_wsl2_advanced, manage, read_wsl2_config, resource_mib, vhdx_sizes, CompactMode,
